@@ -1,322 +1,120 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Atlas Router - LLM Routing Dashboard</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
-  <script>pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';</script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.4.21/mammoth.browser.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/4.0.2/tesseract.min.js"></script>
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-  <style>
-    :root {
-      --bg: #07111f;
-      --bg-2: #0b1627;
-      --panel: rgba(15, 29, 50, 0.82);
-      --card: rgba(255, 255, 255, 0.075);
-      --border: rgba(255, 255, 255, 0.14);
-      --border-2: rgba(255, 255, 255, 0.22);
-      --text: #eef6ff;
-      --muted: #9fb2c8;
-      --accent: #69e3ff;
-      --accent-2: #a78bfa;
-      --danger: #fb7185;
-      --warning: #fbbf24;
-      --success: #22c55e;
-      --shadow: 0 24px 70px rgba(0, 0, 0, 0.38);
-      --radius-xl: 28px;
-      --radius-md: 14px;
-      --sans: 'Outfit', Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    ::-webkit-scrollbar { width: 8px; height: 8px; }
-    ::-webkit-scrollbar-track { background: rgba(0,0,0,0.1); border-radius: 4px; }
-    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 4px; }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; background-color: var(--bg); color: var(--text);
-      font-family: var(--sans); line-height: 1.5;
-      -webkit-font-smoothing: antialiased;
-      background-image: radial-gradient(circle at 15% 50%, rgba(105, 227, 255, 0.04), transparent 25%),
-                        radial-gradient(circle at 85% 30%, rgba(167, 139, 250, 0.04), transparent 25%);
-      background-attachment: fixed;
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
-      animation: breatheBg 15s ease-in-out infinite alternate;
-    }
-    @keyframes breatheBg {
-      0% { background-position: 0% 0%; }
-      100% { background-position: 100% 100%; }
-    }
-    h1, h2, h3, h4 { margin: 0; font-weight: 700; letter-spacing: -0.02em; }
-    button, input, select, textarea { font-family: inherit; color: inherit; }
-    
-    .app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
-    .topbar { display: flex; justify-content: space-between; align-items: center; padding: 16px 32px; background: rgba(7, 17, 31, 0.7); backdrop-filter: blur(20px); border-bottom: 1px solid var(--border); z-index: 100; flex-shrink: 0; }
-    .brand { display: flex; align-items: center; gap: 16px; }
-    .brand-icon { width: 40px; height: 40px; border-radius: 12px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); display: flex; align-items: center; justify-content: center; color: #000; font-weight: 900; font-size: 20px; }
-    .topbar-stats { display: flex; gap: 16px; align-items: center; }
-    .pill { background: var(--card); border: 1px solid var(--border); padding: 6px 14px; border-radius: 99px; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-    
-    .layout { display: grid; grid-template-columns: minmax(320px, 420px) minmax(0, 1fr); gap: 32px; padding: 32px; max-width: 1600px; margin: 0 auto; width: 100%; align-items: start; flex: 1; overflow: hidden; }
-    .panel { background: var(--panel); backdrop-filter: blur(24px); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 32px; box-shadow: 0 4px 24px -4px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1); height: 100%; overflow-y: auto; transition: box-shadow 0.3s; }
-    
-    .form-group { margin-bottom: 24px; }
-    .form-group label { display: block; font-size: 12px; font-weight: 600; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
-    input[type="text"], input[type="number"], select, textarea { width: 100%; background: rgba(0,0,0,0.3); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px 16px; font-size: 14px; transition: all 0.3s ease; }
-    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); background: rgba(0,0,0,0.5); box-shadow: 0 0 0 3px rgba(105, 227, 255, 0.15); }
-    textarea { resize: vertical; min-height: 120px; }
-    
-    .btn { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #000; border: none; padding: 16px 24px; border-radius: var(--radius-md); font-weight: 700; font-size: 16px; cursor: pointer; width: 100%; transition: all 0.3s; }
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(105, 227, 255, 0.4); filter: brightness(1.1); }
-    
-    .accordion { margin-bottom: 24px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); overflow: hidden; }
-    .accordion-header { padding: 16px; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; justify-content: space-between; user-select: none; }
-    .accordion-header:hover { background: rgba(255,255,255,0.05); }
-    .accordion-content { display: none; padding: 20px; border-top: 1px solid var(--border); background: rgba(0,0,0,0.2); }
-    .accordion.open .accordion-content { display: block; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    
-    .file-drop { border: 2px dashed var(--border-2); border-radius: var(--radius-md); padding: 32px 20px; text-align: center; background: rgba(0,0,0,0.2); cursor: pointer; transition: all 0.3s ease; }
-    .file-drop:hover, .file-drop.dragover { border-color: var(--accent); background: rgba(105, 227, 255, 0.05); transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
-    .check-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-    .check-row input[type="checkbox"] { width: 18px; height: 18px; }
-    .file-item { display: flex; justify-content: space-between; align-items: center; background: rgba(255,255,255,0.05); border: 1px solid var(--border); padding: 10px 16px; border-radius: var(--radius-md); font-size: 13px; margin-bottom: 6px; }
-    
-    .main-content { min-width: 0; height: 100%; overflow-y: auto; padding-right: 16px; padding-bottom: 32px; }
-    .decision-hero { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 24px; margin-bottom: 32px; scroll-margin-top: 20px; }
-    .selected-card, .chart-card { background: linear-gradient(145deg, rgba(30,41,59,0.5), rgba(15,23,42,0.8)); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 40px; box-shadow: 0 20px 40px -10px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.15); min-width: 0; transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s cubic-bezier(0.4, 0, 0.2, 1); }
-    .selected-card:hover, .chart-card:hover { transform: translateY(-4px); box-shadow: 0 30px 60px -12px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.2); }
-    .status-row { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 18px; }
-    .selected-model { font-size: clamp(28px, 4vw, 48px); line-height: 1.05; overflow-wrap: anywhere; margin-bottom: 12px; }
-    .selected-meta { color: var(--muted); font-size: 16px; margin: 0 0 32px; }
-    .hero-card { background: linear-gradient(145deg, rgba(30,41,59,0.5), rgba(15,23,42,0.8)); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 40px; position: relative; overflow: hidden; }
-    .hero-model { font-size: 48px; font-weight: 800; margin-bottom: 12px; }
-    .hero-meta { color: var(--muted); font-size: 16px; margin-bottom: 32px; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
-    .kpi { background: rgba(0,0,0,0.3); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); }
-    .kpi strong { display: block; font-size: 24px; margin-bottom: 6px; }
-    
-    .empty-state { text-align: center; padding: 100px 20px; }
-    .empty-state .icon { font-size: 64px; margin-bottom: 24px; opacity: 0.5; }
-    
-    table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin-top: 16px; }
-    th { text-align: left; padding: 0 16px 8px; font-size: 12px; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-    td { padding: 16px; background: rgba(255,255,255,0.02); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-    .bar-row { display: flex; align-items: flex-start; gap: 12px; }
-    .conf-bar-row { display: grid; grid-template-columns: 140px 1fr; align-items: center; gap: 16px; }
-    .bar-track { height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; }
-    .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 3px; }
-    .badge { padding: 6px 14px; border-radius: 8px; font-size: 12px; font-weight: 700; display: inline-block; }
-    .badge.success { background: rgba(34, 197, 94, 0.15); color: var(--success); border: 1px solid rgba(34, 197, 94, 0.3); }
-    .badge.warn { background: rgba(251, 191, 36, 0.15); color: var(--warning); border: 1px solid rgba(251, 191, 36, 0.3); }
-    .badge.danger { background: rgba(251, 113, 133, 0.15); color: var(--danger); border: 1px solid rgba(251, 113, 133, 0.3); }
-    .table-wrap { overflow-x: auto; }
-    @property --p {
-      syntax: '<angle>';
-      inherits: false;
-      initial-value: 0deg;
-    }
-    .rank { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,0.06); font-weight: 700; }
-    .gauge { width: 180px; aspect-ratio: 1; margin: 8px auto 0; border-radius: 50%; display: grid; place-items: center; background: conic-gradient(var(--accent) var(--p), rgba(255,255,255,0.08) 0); position: relative; transition: --p 1.5s cubic-bezier(0.22, 1, 0.36, 1); }
-    .gauge::before { content: ""; position: absolute; inset: 16px; border-radius: 50%; background: var(--bg-2); border: 1px solid var(--border); box-shadow: inset 0 2px 10px rgba(0,0,0,0.5); }
-    .gauge-content { position: relative; z-index: 1; display: grid; gap: 4px; text-align: center; }
-    .gauge-content strong { font-size: 30px; text-shadow: 0 0 20px rgba(105, 227, 255, 0.4); }
-    .gauge-content span { color: var(--muted); font-size: 12px; }
-    @media (max-width: 980px) {
-      html, body { height: auto !important; min-height: 100vh; overflow-y: auto !important; overflow-x: hidden !important; }
-      .app { height: auto; min-height: 100vh; overflow: visible; display: flex; flex-direction: column; }
-      .topbar { padding: 16px; flex-direction: column; align-items: flex-start; gap: 12px; height: auto; }
-      .layout { display: flex; flex-direction: column; align-items: stretch; padding: 16px; gap: 16px; overflow: visible; height: auto; flex: none; }
-      .panel { height: auto; overflow: visible; padding: 20px; flex: none; }
-      .main-content { height: auto; overflow: visible; padding: 0 0 20px 0; flex: none; }
-      .decision-hero { grid-template-columns: 1fr; gap: 16px; }
-      .kpi-grid { grid-template-columns: 1fr 1fr; gap: 12px; }
-      .selected-card, .chart-card { padding: 20px; }
-      .grid-2 { grid-template-columns: 1fr; }
-      .selected-model { font-size: 32px; }
-      .gauge { width: 140px; }
-    }
-    @media (max-width: 480px) {
-      .kpi-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
-      .topbar-stats { flex-direction: column; align-items: flex-start; gap: 8px; width: 100%; }
-      .topbar-stats .pill { width: 100%; justify-content: center; }
-      .modal { width: 95vw; }
-      .modal-header, .modal-controls, .modal-body { padding: 16px; }
-      
-      /* Mobile Table Scrolling */
-      .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -12px; padding: 0 12px; }
-      .table-wrap table { table-layout: auto; min-width: 450px; }
-      th, td { padding: 12px 10px; font-size: 12px; white-space: nowrap; }
-      .conf-bar-row { grid-template-columns: 100px auto; gap: 12px; }
-      
-      .kpi { padding: 12px; }
-      .kpi strong { font-size: 20px; }
-      .selected-model { font-size: 28px; }
-      .selected-card { padding: 20px; }
-      .panel { padding: 16px; border-radius: 20px; }
-      .hero-card { padding: 20px; }
-      
-      /* Full width buttons on mobile */
-      #submitFeedbackBtn { width: 100% !important; }
-      #feedbackFamily, #feedbackComplexity { min-width: 100% !important; }
-    }
-    
-    .toast { position: fixed; bottom: 24px; right: 24px; background: rgba(15, 29, 50, 0.95); border: 1px solid var(--border); padding: 16px 24px; border-radius: 14px; box-shadow: var(--shadow); z-index: 1000; transition: all 0.3s; }
-    .toast.hidden { opacity: 0; pointer-events: none; transform: translateY(20px); }
-  
-    .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.6); backdrop-filter: blur(8px); display: flex; justify-content: center; align-items: center; z-index: 2000; opacity: 0; pointer-events: none; transition: opacity 0.2s; }
-    .modal-overlay.active { opacity: 1; pointer-events: all; }
-    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xl); width: 600px; max-width: 90vw; max-height: 85vh; display: flex; flex-direction: column; box-shadow: var(--shadow); overflow: hidden; transform: translateY(20px); transition: transform 0.2s; }
-    .modal-overlay.active .modal { transform: translateY(0); }
-    .modal-header { padding: 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-    .modal-header h2 { font-size: 20px; margin: 0; }
-    .modal-close { cursor: pointer; font-size: 24px; color: var(--muted); background: none; border: none; }
-    .modal-close:hover { color: var(--text); }
-    .modal-controls { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; gap: 16px; align-items: center; background: rgba(0,0,0,0.2); }
-    .modal-body { flex: 1; overflow-y: auto; padding: 16px 24px; display: grid; gap: 8px; }
-    .model-option { display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.03); border: 1px solid var(--border); padding: 12px 16px; border-radius: var(--radius-md); cursor: pointer; transition: background 0.1s; }
-    .model-option:hover { background: rgba(255,255,255,0.06); }
-    .model-option input[type="checkbox"] { width: 18px; height: 18px; cursor: pointer; pointer-events: none; }
-    .btn-small { background: rgba(255,255,255,0.1); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
-    .btn-small:hover { background: rgba(255,255,255,0.15); }
-    .btn-outline { background: transparent; border: 1px solid var(--accent); color: var(--accent); padding: 12px; border-radius: var(--radius-md); cursor: pointer; font-weight: 600; width: 100%; text-align: center; margin-bottom: 16px; transition: all 0.2s; }
-    .btn-outline:hover { background: rgba(105, 227, 255, 0.1); }
-</style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Atlas Router · Live demo</title>
+<meta name="description" content="Atlas Router reads a request, checks 101 AI models against it, and chooses the best one, or abstains when no model is sure enough. It runs entirely in your browser.">
+<meta name="author" content="Mantavya Maan">
+<meta name="theme-color" content="#030305">
+<meta name="color-scheme" content="dark">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f3f4f6'/%3E%3Cstop offset='1' stop-color='%23d1d5db'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Ctext x='32' y='44' font-family='Arial, sans-serif' font-size='30' font-weight='700' fill='%23000000' text-anchor='middle'%3EMM%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wdth,wght@75..125,400..700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="screen/style.css">
 </head>
-<body>
-  <div class="app">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-icon">A</div>
-        <div>
-          <h1>Atlas Router</h1>
-          <p style="margin:0; font-size:13px; color:var(--muted)">Model selection & confidence orchestration</p>
+<body id="top">
+<a class="skip" href="#panel">Skip to the controls</a>
+<header class="nav"><div class="wrap">
+  <a class="brand" href="https://mantavyamaan.github.io/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg><span>MM</span><b>Portfolio</b></a>
+  <nav class="tools" style="--n:5" aria-label="Projects"><a href="https://mantavyamaan.github.io/Neural-Gateway/demo/">Gateway</a><a href="https://mantavyamaan.github.io/Atlas-Router/atlas_router.html" aria-current="page">Atlas</a><a href="https://mantavyamaan.github.io/DocuMind-AI/static_demo/">DocuMind</a><a href="https://mantavyamaan.github.io/Multi-Agent-Orchestrator/demo/">Agents</a><a href="https://mantavyamaan.github.io/Prompt_optimizer/docs/">Prompts</a></nav>
+  <a class="repo" href="https://github.com/mantavyamaan/Atlas-Router">View the code</a>
+</div></header>
+<main>
+<section class="bench">
+  <div class="scene" id="scene"></div>
+  <div class="wrap cols">
+    <div class="stage">
+      <header id="words">
+        <p class="kind">Atlas Router</p>
+        <h1 class="metal" data-t="Where should this request go?">Where should this request go?</h1>
+        <p class="verdict" id="verdict" aria-live="polite">Write a request. Atlas reads it, tests 101 models against it, and sends it to the best one. When no model is sure enough, it says so instead.</p>
+      </header>
+      <div class="box" id="box"><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag city" data-city></div><div class="tag" data-check></div><div class="tag" data-check></div><div class="tag on" id="chosen"></div><div class="tag" id="over"></div></div>
+      <p class="legend" id="legend">Each crystal is a model, and each ring on the globe is a company. Taller crystals have better test scores.</p>
+      <div class="facts">
+        <div class="fact"><span>Selected model</span><b id="f-model">–</b></div><div class="fact"><span>Confidence</span><b id="f-conf">–</b></div>
+        <div class="fact"><span>First word after</span><b id="f-lat">–</b></div><div class="fact"><span>Est. cost</span><b id="f-cost">–</b></div>
+      </div>
+    </div>
+    <div class="panel" id="panel">
+      <div class="bar foil"><div class="seg" role="tablist" aria-label="Steps" style="--n:4">
+        <button type="button" role="tab" data-tab="ask" id="t-ask" aria-controls="p-ask" aria-selected="true">Request</button><button type="button" role="tab" data-tab="why" id="t-why" aria-controls="p-why" aria-selected="false" tabindex="-1" disabled>Decision</button><button type="button" role="tab" data-tab="rivals" id="t-rivals" aria-controls="p-rivals" aria-selected="false" tabindex="-1" disabled>Rivals</button><button type="button" role="tab" data-tab="teach" id="t-teach" aria-controls="p-teach" aria-selected="false" tabindex="-1" disabled>Teach it</button>
+      </div></div>
+
+      <div class="pane" role="tabpanel" id="p-ask" aria-labelledby="t-ask">
+        <section class="card foil" id="drop">
+          <h2><label for="prompt">Your request</label></h2>
+          <textarea id="prompt" placeholder="Describe your task, for example: Extract the pricing tier liabilities from this contract."></textarea>
+          <div class="act"><button type="button" class="btn solid" id="route">Route the request <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6l6 6-6 6"/></svg></button><button type="button" class="btn soft" id="attach"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.500l-8.100 8.100a5 5 0 0 1-7.100-7.100l8.500-8.500a3.400 3.400 0 0 1 4.800 4.800l-8.400 8.400a1.700 1.700 0 0 1-2.400-2.400l7.500-7.500"/></svg> Attach files</button><input type="file" id="files" multiple hidden></div>
+          <div class="chips" id="file-list" hidden></div>
+          <h3>Or try one of these</h3><div class="chips" id="tries"><button type="button" class="chip">Implement a concurrent web crawler in Python with rate limiting and tests</button><button type="button" class="chip">Review the obligations and termination clauses in this supply contract</button><button type="button" class="chip">Prove that the square root of two is irrational, step by step</button><button type="button" class="chip">Write a poem about the sea</button></div>
+        </section>
+        <p class="note"><b>Everything here runs in your browser.</b> The router is real and works out every choice on the spot. The 101 models' scores, prices and speeds are made up to test it. Its successor, <a href="https://mantavyamaan.github.io/Neural-Gateway/demo/">Neural Gateway</a>, uses live data.</p>
+        <details class="more foil" id="models"><summary><span>Models it may use <i class="hint" id="models-count">101 of 101</i></span></summary><div>
+          <input class="line" type="search" id="find" placeholder="Search by model or company" aria-label="Search the models" autocomplete="off"><div class="act"><button type="button" class="btn soft" id="every">Select all</button><button type="button" class="btn soft" id="none">Select none</button></div><div class="picklist" id="list"></div></div></details>
+        <details class="more foil" id="rules"><summary>Rules and limits</summary><div>
+          <div class="field"><label for="profile">What matters most</label><span class="pick"><select id="profile"><option value="auto">Detect it from the request</option><option value="generic_balanced">Balanced</option><option value="quality_first">Quality first</option><option value="budget_first">Low cost first</option><option value="latency_first">Speed first</option></select><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></span></div>
+          <div class="pairs"><div class="field"><label for="tokens-in">Tokens in</label><input class="line" id="tokens-in" autocomplete="off" spellcheck="false" type="number" inputmode="numeric" min="1" placeholder="Worked out"></div><div class="field"><label for="tokens-out">Tokens out</label><input class="line" id="tokens-out" autocomplete="off" spellcheck="false" type="number" inputmode="numeric" min="1" placeholder="Worked out"></div><div class="field"><label for="max-latency">Longest wait for the first word, ms</label><input class="line" id="max-latency" autocomplete="off" spellcheck="false" type="number" inputmode="numeric" min="1" placeholder="No limit"></div><div class="field"><label for="max-cost">Highest cost, $</label><input class="line" id="max-cost" autocomplete="off" spellcheck="false" type="number" inputmode="decimal" min="0" step="0.01" placeholder="No limit"></div></div>
+          <div class="field" style="margin-top:16px"><label for="least">Lowest confidence it may act on</label><output id="least-out" for="least"></output><input type="range" id="least" min="0" max="0.95" step="0.01" value="0.20"><small>Below this, Atlas abstains. It is the notch on the dial.</small></div>
+          <div class="field"><label for="allowed">Only these companies</label><input class="line" id="allowed" list="companies" autocomplete="off" placeholder="All, or names with commas"></div>
+          <div class="field"><label for="banned">Never these companies</label><input class="line" id="banned" list="companies" autocomplete="off" placeholder="None, or names with commas"></div><datalist id="companies"></datalist>
+          <div class="pairs" style="margin-top:18px"><div class="swap"><span id="no-open-n">No open-weight models</span><button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="no-open-n" id="no-open"><i></i></button></div><div class="swap"><span id="no-web-n">No web access</span><button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="no-web-n" id="no-web"><i></i></button></div><div class="swap"><span id="single-n">One model only</span><button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="single-n" id="single"><i></i></button></div><div class="swap"><span id="verify-n">Always check the answer</span><button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="verify-n" id="verify"><i></i></button></div></div>
+        </div></details>
+      </div>
+
+      <div class="pane" role="tabpanel" id="p-why" aria-labelledby="t-why" hidden>
+        <div id="stopped" hidden></div>
+        <div class="pane" id="decided">
+          <section class="card foil">
+            <h2>How the request was read</h2>
+            <h3>Task</h3><div class="chips" id="c-task"></div>
+            <h3>Risk and complexity</h3><div class="chips" id="c-risk"></div>
+                      </section>
+          <section class="card foil"><h2>Who does what</h2>
+            <h3>Does the work</h3><div class="rows" id="c-stages"></div>
+            <h3>Checks the answer</h3><div class="chips" id="c-checks"></div>
+            <h3>Steps in if the first choice fails</h3><div class="chips" id="c-next"></div>
+          </section>
+          <section class="card foil"><h2>Time and cost</h2><div class="rows" id="c-time"></div></section>
+          <section class="card foil"><h2>How sure it is</h2><p>Atlas plays the contest 1,500 times. Each time it draws how good every model might really be, and the confidence is how often the winner wins.</p><div class="bars" id="sure"></div></section>
+          <section class="card foil"><h2>From 101 models to one</h2><div class="bars" id="trace"></div></section>
+          <p class="note" id="notes" hidden></p>
         </div>
+        <details class="more foil"><summary>Raw decision, as JSON</summary><div><pre id="raw" tabindex="0"></pre><div class="act"><button type="button" class="btn soft" id="copy-raw"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.500"/><path d="M5.500 15H5a1.500 1.500 0 0 1-1.500-1.500V5A1.500 1.500 0 0 1 5 3.500h8.500A1.500 1.500 0 0 1 15 5v.5"/></svg> Copy</button></div></div></details>
       </div>
-      <div class="topbar-stats">
-        <div class="pill"><div style="width:8px; height:8px; border-radius:50%; background:var(--success); box-shadow:0 0 8px var(--success);"></div> Runtime active</div>
-        <div class="pill" id="registryPill">Registry: 101 models</div>
+
+      <div class="pane" role="tabpanel" id="p-rivals" aria-labelledby="t-rivals" hidden>
+        <section class="card foil"><h2>The closest rivals</h2><p>These models reached the final, where no other model beat them on quality, cost and speed all at once.</p><div class="scroll" style="margin-top:12px"><table><thead><tr><th scope="col">Model</th><th scope="col">Role</th><th scope="col">Wins</th></tr></thead><tbody id="rivals"></tbody></table></div></section>
       </div>
-    </header>
 
-    <main class="layout">
-      <aside class="panel sticky">
-        <div style="margin-bottom:24px;">
-          <h2 style="font-size:22px;">Routing Request</h2>
-        </div>
-        
-        <form id="routerForm">
-          <div class="form-group">
-            <label for="prompt">Task Prompt</label>
-            <textarea id="prompt" placeholder="E.g. Extract the pricing tier liabilities..."></textarea>
-          </div>
-          
-          <div class="form-group">
-            <label>Upload Artifacts</label>
-            <div class="file-drop" id="fileDrop">
-              <input type="file" id="fileInput" multiple style="display:none;" />
-              <p>Drop files here or click to inspect</p>
-            </div>
-            <div id="fileList" style="margin-top:12px; display:grid; gap:8px;"></div>
-          </div>
-          
-          <button type="submit" class="btn">Run Router ➔</button>
-          <div style="height: 16px;"></div>
-          <button type="button" class="btn-outline" id="manageModelsBtn">⚙️ Manage Enabled Models (101/101)</button>
-          <div style="height: 8px;"></div>
-          
-          <div class="accordion">
-            <div class="accordion-header" onclick="this.parentElement.classList.toggle('open')">
-              <span>Advanced Constraints</span>
-              <span>▼</span>
-            </div>
-            <div class="accordion-content">
-              <div class="form-group">
-                <label for="profileName">Routing Profile</label>
-                <select id="profileName">
-                  <option value="auto">Auto-Detect Workflow</option>
-                  <option value="generic_balanced">Balanced (Default)</option>
-                  <option value="quality_first">Quality First</option>
-                  <option value="budget_first">Budget First</option>
-                  <option value="latency_first">Latency First</option>
-                </select>
-              </div>
-              <div class="grid-2">
-                <div class="form-group"><label>Est. Input</label><input id="estimatedTokens" type="number" placeholder="Auto" /></div>
-                <div class="form-group"><label>Est. Output</label><input id="estimatedOutputTokens" type="number" placeholder="Auto" /></div>
-              </div>
-              <div class="grid-2">
-                <div class="form-group"><label>Max wait for the first word (ms)</label><input id="maxLatency" type="number" /></div>
-                <div class="form-group"><label>Max cost ($)</label><input id="maxCost" type="number" step="0.01" /></div>
-              </div>
-              <div class="form-group"><label>Min Confidence</label><input id="minConfidence" type="number" step="0.01" value="0.20" /></div>
-              <div class="form-group"><label>Allowed Providers</label><input id="allowedProviders" type="text" /></div>
-              <div class="form-group"><label>Disallowed Providers</label><input id="disallowedProviders" type="text" /></div>
-              <div class="check-row"><input type="checkbox" id="noOpenWeight" /><label>Reject open weight</label></div>
-              <div class="check-row"><input type="checkbox" id="noWebAccess" /><label>Reject web access</label></div>
-              <div class="check-row"><input type="checkbox" id="singleModel" /><label>Force single model</label></div>
-              <div class="check-row"><input type="checkbox" id="mandatoryVerifier" /><label>Force mandatory verifier</label></div>
-            </div>
-          </div>
-        </form>
-      </aside>
-
-      <section class="main-content">
-        <div id="results">
-          <div class="panel empty-state">
-            <div class="icon">🚀</div>
-            <h2>Ready to route</h2>
-            <p style="color: var(--muted); margin-top: 12px;">Enter a task prompt and click "Run Router" to begin.</p>
-          </div>
-        </div>
-      </section>
-    </main>
-  </div>
-
-
-  <div id="modelModal" class="modal-overlay">
-    <div class="modal">
-      <div class="modal-header">
-        <h2>Manage Enabled Models</h2>
-        <button class="modal-close" id="closeModalBtn">&times;</button>
-      </div>
-      <div class="modal-controls">
-        <input type="text" id="modalSearch" placeholder="Search models or providers..." style="flex:1;" />
-        <button class="btn-small" id="selectAllBtn">Select All</button>
-        <button class="btn-small" id="deselectAllBtn">Deselect All</button>
-      </div>
-      <div class="modal-body" id="modalBody">
-        <!-- populated by js -->
+      <div class="pane" role="tabpanel" id="p-teach" aria-labelledby="t-teach" hidden>
+        <section class="card foil"><h2>Correct how it read your request</h2><p>If Atlas got your task wrong, give the right label here. It remembers it in this browser and uses it for requests like this one.</p>
+          <div class="pairs"><div class="field"><label for="fb-family">Task</label><span class="pick"><select id="fb-family"><option value="coding">Coding</option><option value="creative">Creative</option><option value="mathematics">Mathematics</option><option value="reasoning">Reasoning</option><option value="research">Research</option><option value="education">Education</option><option value="data_analysis">Data analysis</option><option value="document_qa">Document Q&amp;A</option><option value="translation">Translation</option><option value="summarization">Summarization</option><option value="agent">Agent or workflow</option><option value="chat">General chat</option></select><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></span></div><div class="field"><label for="fb-complexity">Complexity</label><span class="pick"><select id="fb-complexity"><option value="auto">Work it out</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></span></div></div>
+          <div class="act"><button type="button" class="btn solid" id="teach">Save the correction</button><button type="button" class="btn soft" id="again">Route it again</button></div><p class="note" id="taught" role="status" hidden></p></section>
       </div>
     </div>
   </div>
-
-  <div id="toast" class="toast hidden">
-    <strong id="toastTitle" style="display:block; margin-bottom: 4px;"></strong>
-    <p id="toastBody" style="margin: 0; font-size: 14px; color: #9fb2c8;"></p>
+</section>
+<div class="below"><div class="ground" aria-hidden="true"></div>
+<section id="how"><div class="wrap">
+  <h2 class="metal big" data-t="It reads, rules out, then plays" style="display:inline-block">It reads, rules out, then plays</h2>
+  <p class="sub">Atlas is the first version of my router. It has no server: the parser, the rules and the simulation are plain JavaScript that you can read in the code.</p>
+  <div class="steps4">
+    <article class="foil"><svg viewBox="0 0 240 110" aria-hidden="true"><rect class="soft-l" x="20" y="16" width="112" height="78" rx="10"/><path class="hard" d="M36 38h62M36 55h80M36 72h44"/><path class="dash" d="M140 55h34"/><circle class="solid-l" cx="192" cy="34" r="8"/><circle class="dim-l" cx="206" cy="58" r="8"/><circle class="dim-l" cx="192" cy="82" r="8"/></svg><h3><span class="metal" data-t="It reads the request">It reads the request</span></h3><p>Words and attached files tell it the kind of task, the subject, the risk, and the stages the work needs.</p></article>
+    <article class="foil"><svg viewBox="0 0 240 110" aria-hidden="true"><path class="faint" d="M28 94v-46l5-9 5 9v46z"/><path class="hard" d="M58 94v-30l5-9 5 9v30z"/><path class="faint" d="M88 94v-58l5-9 5 9v58z"/><path class="hard" d="M118 94v-22l5-9 5 9v22z"/><path class="faint" d="M148 94v-40l5-9 5 9v40z"/><path class="hard" d="M178 94v-66l5-9 5 9v66z"/><path class="faint" d="M208 94v-34l5-9 5 9v34z"/><path class="faint" d="M16 94h208"/></svg><h3><span class="metal" data-t="It rules models out">It rules models out</span></h3><p>A model that lacks a skill, breaks a limit, or isn't safe enough for the subject leaves before any scoring.</p></article>
+    <article class="foil"><svg viewBox="0 0 240 110" aria-hidden="true"><path class="faint" d="M20 92h200"/><path class="hard" d="M24 90C64 88 72 22 100 22s36 66 76 68"/><path class="dash" d="M84 90c30-2 36-44 60-44s30 42 66 44"/></svg><h3><span class="metal" data-t="It plays 1,500 rounds">It plays 1,500 rounds</span></h3><p>Every round draws each score from what is known and unknown about the model. Uncertain models get their chance too.</p></article>
+    <article class="foil"><svg viewBox="0 0 240 110" aria-hidden="true"><circle class="faint" cx="120" cy="56" r="42"/><path class="hard" d="M120 14a42 42 0 0 1 20 79"/><path class="hard" d="M160 24l10-8"/></svg><h3><span class="metal" data-t="It knows when to stop">It knows when to stop</span></h3><p>If the winner wins too rarely, Atlas abstains. If the subject is sensitive, it asks for a person to check.</p></article>
   </div>
-
-  <!-- DUMMY ELEMENTS TO PREVENT ROUTER CRASH -->
-  <div style="display:none;">
-    <button id="resetBtn"></button>
-    <button id="copyJsonBtn"></button>
-    <button id="downloadHtmlBtn"></button>
-    <span id="metricModels"></span>
-    <div id="formatChecks"></div>
-  </div>
-
-  <!-- ERROR CATCHER FOR DEBUGGING -->
-  <script>
-    window.addEventListener('error', function(e) { alert('JS Error: ' + e.message); });
-    window.addEventListener('unhandledrejection', function(e) { alert('Promise Rejection: ' + e.reason); });
-  </script>
+</div></section>
+</div>
+</main>
+<footer><div class="wrap"><div><a class="brand" href="https://mantavyamaan.github.io/"><span>MM</span><b>Mantavya Maan</b></a><p>Built by Mantavya Maan. The code for every project is on GitHub.</p></div><nav aria-label="Other projects" style="grid-template-columns:repeat(4,minmax(0,1fr))"><a href="https://mantavyamaan.github.io/Neural-Gateway/demo/"><b>Neural Gateway</b><span>Picks the right AI model for each request.</span></a><a href="https://mantavyamaan.github.io/DocuMind-AI/static_demo/"><b>DocuMind AI</b><span>Answers questions from your own documents.</span></a><a href="https://mantavyamaan.github.io/Multi-Agent-Orchestrator/demo/"><b>Multi-Agent Orchestrator</b><span>Splits a goal into tasks and works on them side by side.</span></a><a href="https://mantavyamaan.github.io/Prompt_optimizer/docs/"><b>Prompt Optimizer</b><span>Turns a rough idea into a strong prompt.</span></a></nav></div></footer>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="model_registry.js"></script>
 <script src="router_logic.js"></script>
-<script src="atlas_ui.js"></script>
-
+<script src="screen/scene.js"></script>
+<script src="screen/app.js"></script>
 </body>
 </html>
