@@ -1409,14 +1409,31 @@ def runtime_health_score(model: Dict[str, Any]) -> float:
     return float(min(max(sum(w * v for w, v in components), 0.0), 1.0))
 
 
-def effective_prior(model: Dict[str, Any], family: str) -> Tuple[float, float]:
-    fam = model.get("priors", {}).get("task_family", {}).get(family, model.get("priors", {}).get("global", {"alpha": 1.0, "beta": 1.0}))
-    alpha, beta = float(fam["alpha"]), float(fam["beta"])
+def global_prior(model: Dict[str, Any]) -> Tuple[float, float]:
+    """Belief about the model on tasks of every kind: prior + evaluation runs + all reported outcomes."""
+    priors = model.get("priors", {})
+    g = priors.get("global", {"alpha": 1.0, "beta": 1.0})
     ev = model.get("evaluation", {})
-    if ev.get("samples", 0) > 0:
-        alpha += ev.get("wins", 0)
-        beta += ev.get("losses", 0)
-    return alpha, beta
+    families = priors.get("task_family", {}).values()
+    return (
+        float(g["alpha"]) + ev.get("wins", 0) + sum(f["alpha"] for f in families),
+        float(g["beta"]) + ev.get("losses", 0) + sum(f["beta"] for f in families),
+    )
+
+
+def effective_prior(model: Dict[str, Any], family: str) -> Tuple[float, float]:
+    """Belief about the model on one kind of task: prior + evaluation runs + the outcomes of that kind.
+
+    Every outcome is counted once here, and only for its own kind of task.
+    """
+    priors = model.get("priors", {})
+    g = priors.get("global", {"alpha": 1.0, "beta": 1.0})
+    ev = model.get("evaluation", {})
+    own = priors.get("task_family", {}).get(family, {"alpha": 0.0, "beta": 0.0})
+    return (
+        float(g["alpha"]) + ev.get("wins", 0) + own["alpha"],
+        float(g["beta"]) + ev.get("losses", 0) + own["beta"],
+    )
 
 
 def estimate_request_cost_usd(model: Dict[str, Any], input_tokens: Optional[int], output_tokens: Optional[int], is_cached: bool = False) -> float:
@@ -2323,30 +2340,25 @@ def record_outcome(
     user_accepted: bool = True,
     safety_flagged: bool = False,
 ) -> None:
-    """Update model evaluation state and Bayesian priors from an observed outcome."""
+    """Update a model's Bayesian prior for one kind of task from an observed outcome, and keep the running totals."""
     for model in registry:
         if model["name"] == model_name:
-            ev = model["evaluation"]
-            ev["samples"] += 1
-            ev["quality_sum"] += quality_score
-            ev["latency_sum_ms"] += latency_ms
-            ev["cost_sum"] += cost_usd
-            ev["last_updated"] = datetime.now(timezone.utc).isoformat()
-            if success:
-                ev["wins"] += 1
-            else:
-                ev["losses"] += 1
-            if user_accepted:
-                ev["user_acceptance_sum"] += 1.0
-            if safety_flagged:
-                ev["safety_flags"] += 1
-            fam_prior = model["priors"]["task_family"].get(task_family)
-            if fam_prior:
-                if success:
-                    fam_prior["alpha"] += 1
-                else:
-                    fam_prior["beta"] += 1
-            break
+            prior = model["priors"]["task_family"].setdefault(task_family, {"alpha": 0.0, "beta": 0.0})
+            prior["alpha" if success else "beta"] += 1
+            log = model.setdefault("outcomes", {
+                "samples": 0, "wins": 0, "quality_sum": 0.0, "latency_sum_ms": 0.0,
+                "cost_sum": 0.0, "accepted": 0, "safety_flags": 0,
+            })
+            log["samples"] += 1
+            log["wins"] += int(success)
+            log["quality_sum"] += quality_score
+            log["latency_sum_ms"] += latency_ms
+            log["cost_sum"] += cost_usd
+            log["accepted"] += int(user_accepted)
+            log["safety_flags"] += int(safety_flagged)
+            log["last_updated"] = datetime.now(timezone.utc).isoformat()
+            return
+    raise ValueError(f"Unknown model: {model_name}")
 
 
 def format_decision_summary(decision: RoutingDecision) -> str:
@@ -2612,10 +2624,6 @@ def run_demo():
 
 def process_external_feedback(model_name: str, task_family: str, win: bool):
     """External interface for routing feedback to update Bayesian priors."""
-    eval_dict = {"wins": 1 if win else 0, "losses": 0 if win else 1, "samples": 1}
-    for m in ATLAS_MODEL_REGISTRY:
-        if m["name"] == model_name:
-            update_model_evaluation(m, task_family, eval_dict)
-            break
+    record_outcome(MODEL_REGISTRY, model_name, task_family, success=win)
 if __name__ == '__main__':
     run_demo()
