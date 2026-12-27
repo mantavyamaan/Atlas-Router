@@ -138,10 +138,10 @@ ARTIFACT_LIBS = {
     "ffprobe": _ffprobe_available(),
 }
 
-ROUTER_VERSION = "atlas-router-v2.0.0"
+ROUTER_VERSION = "atlas-router-v2.1.0"
 PARSER_VERSION = "parser-v2.1.0"
 POLICY_VERSION = "policy-v2.1.0"
-SCORING_VERSION = "scoring-v2.0.0"
+SCORING_VERSION = "scoring-v2.1.0"
 CALIBRATION_VERSION = "calibration-v2.0.0"
 REGISTRY_VERSION = "registry-v2.0.0-2026-06-snapshot"
 TELEMETRY_SNAPSHOT_VERSION = "telemetry-snap-2026-06-27"
@@ -149,8 +149,11 @@ SUPPORTED_FORMATS = [
     "text", "image", "pdf", "audio", "video", "spreadsheet", "presentation"
 ]
 
+# Below the request's min_confidence (0.20 unless it says otherwise) the router abstains.
 CONFIDENCE_ABSTAIN_THRESHOLD = 0.20
-CONFIDENCE_ESCALATE_THRESHOLD = 0.20
+# Below this it still answers, but asks for a person to check.
+CONFIDENCE_ESCALATE_THRESHOLD = 0.30
+# High-risk tasks need more certainty than others.
 CONFIDENCE_HIGH_THRESHOLD = 0.45
 
 Models = {
@@ -272,14 +275,14 @@ class StructuredSemanticParse:
 
 @dataclass
 class RequestConstraints:
-    max_latency_ms: Optional[int] = None
+    max_latency_ms: Optional[int] = None  # longest wait for the first word of the answer
     max_cost_usd: Optional[float] = None
     allowed_providers: List[str] = field(default_factory=list)
     disallowed_providers: List[str] = field(default_factory=list)
     allowed_tiers: List[str] = field(default_factory=list)
     no_open_weight: bool = False
     no_web_access: bool = False
-    min_confidence: float = 0.20
+    min_confidence: float = CONFIDENCE_ABSTAIN_THRESHOLD
     required_region: Optional[str] = None
     privacy_class: str = "standard"
     must_use_single_model: bool = False
@@ -370,7 +373,8 @@ class ExecutionPlan:
     stage_routes: List[StageRoute]
     fallback_models: List[str]
     verifier_models: List[str]
-    expected_latency_ms: float
+    expected_latency_ms: float  # until the first word of the answer
+    expected_total_ms: float    # until the whole answer and its reviews are done
     expected_cost_usd: float
     expected_quality: float
     confidence: float
@@ -1304,56 +1308,67 @@ def parse_task_request(
     )
 
 
-def signal_value(model: Dict[str, Any], signal: str) -> float:
-    try:
-        kind, key = signal.split(":", 1)
-    except ValueError:
-        return 0.5
-    if kind == "perf":
-        return model.get("performance", {}).get(key, 0.5)
-    if kind == "bench":
-        val = model.get("benchmarks", {}).get(key, 0.5)
-        return val / 100.0 if val > 1.0 else val
-    if kind == "domain":
-        return min(1.0, model.get("domains", {}).get(key, 0.5))
-    return 0.5
+# Where the registry keeps a signal, if not under its own name.
+SIGNAL_SOURCES: Dict[str, Tuple[str, str]] = {
+    "perf:reasoning": ("benchmarks", "reasoning"),
+    "perf:mathematics": ("benchmarks", "math"),
+    "bench:humaneval": ("performance", "human_eval_score"),
+    "bench:mmlu": ("performance", "mMLU_score"),
+}
+
+STAGE_FAMILIES = {"vision_understanding": "vision", "audio_understanding": "audio"}
+
+
+def signal_value(model: Dict[str, Any], signal: str) -> Optional[float]:
+    """The value of a signal from 0 to 1, or None if the registry doesn't have it."""
+    kind, _, key = signal.partition(":")
+    section, key = SIGNAL_SOURCES.get(signal, ({"perf": "performance", "bench": "benchmarks", "domain": "domains"}.get(kind, ""), key))
+    val = model.get(section, {}).get(key)
+    if val is None:
+        return None
+    return min(1.0, val / 100.0 if val > 1.5 else val)
+
+
+def domain_expertise(model: Dict[str, Any], domain: str) -> float:
+    """Expertise in the domain, or general expertise if the registry has no score for the domain."""
+    domains = model.get("domains", {})
+    return min(1.0, domains.get(DOMAIN_EXPERTISE_MAP.get(domain, "general"), domains.get("general", 0.5)))
+
+
+def signal_fit(model: Dict[str, Any], family: str) -> float:
+    """How good a model is at one kind of task: the weighted average of the signals that are known.
+
+    A missing signal is left out. Counting it as 0.5 made all models look alike.
+    """
+    known = [(signal_value(model, sig), w) for sig, w in TASK_FAMILY_SIGNAL_MAP.get(family, {}).items()]
+    known = [(v, w) for v, w in known if v is not None]
+    if not known:
+        return domain_expertise(model, "general")
+    return sum(v * w for v, w in known) / sum(w for _, w in known)
 
 
 def family_fit(model: Dict[str, Any], task: TaskFeatures) -> float:
-    sigmap = TASK_FAMILY_SIGNAL_MAP.get(task.primary_family)
-    if not sigmap:
-        return model["domains"].get("general", 0.5)
-    base = sum(signal_value(model, sig) * w for sig, w in sigmap.items())
-    domkey = DOMAIN_EXPERTISE_MAP.get(task.domain, "general")
-    domfit = min(1.0, model["domains"].get(domkey, 0.5))
-    fit = 0.75 * base + 0.25 * domfit
-    if task.expected_output == "structured_json":
-        fit = 0.70 * fit + 0.30 * model["performance"].get("json_reliability", 0.5)
-    if task.min_context_window > 100_000:
-        fit = 0.70 * fit + 0.30 * model["performance"].get("long_context", 0.5)
-    if task.requires_ocr:
-        fit = 0.70 * fit + 0.30 * model["performance"].get("ocr", 0.5)
-    if "spreadsheet" in task.input_formats:
-        fit = 0.80 * fit + 0.20 * model["performance"].get("spreadsheet_reasoning", 0.5)
-    if "audio" in task.input_formats:
-        fit = 0.70 * fit + 0.30 * model["performance"].get("audio_understanding", 0.5)
+    fit = 0.75 * signal_fit(model, task.primary_family) + 0.25 * domain_expertise(model, task.domain)
+    extras = [
+        (task.expected_output == "structured_json", "json_reliability", 0.30),
+        (task.min_context_window > 100_000, "long_context", 0.30),
+        (task.requires_ocr, "ocr", 0.30),
+        ("spreadsheet" in task.input_formats, "spreadsheet_reasoning", 0.20),
+        ("audio" in task.input_formats, "audio_understanding", 0.30),
+    ]
+    for needed, skill, weight in extras:
+        value = model["performance"].get(skill)
+        if needed and value is not None:
+            fit = (1 - weight) * fit + weight * value
     return float(min(max(fit, 0.0), 1.0))
 
 
 def stage_fit(model: Dict[str, Any], stage_name: str, task: TaskFeatures) -> float:
-    stage_map = {
-        "domain_reasoning": lambda: min(1.0, model["domains"].get(DOMAIN_EXPERTISE_MAP.get(task.domain, "general"), 0.5)),
-        "structured_output": lambda: model["performance"].get("json_reliability", 0.5),
-        "audio_understanding": lambda: model["performance"].get("audio_understanding", 0.5),
-        "vision_understanding": lambda: model["performance"].get("vision_understanding", 0.5),
-        "ocr": lambda: model["performance"].get("ocr", 0.5),
-        "coding": lambda: model["performance"].get("coding", 0.5),
-        "document_qa": lambda: model["performance"].get("document_qa", 0.5),
-        "summarization": lambda: model["performance"].get("summarization", 0.5),
-    }
-    if stage_name in stage_map:
-        return stage_map[stage_name]()
-    return family_fit(model, task)
+    if stage_name == "domain_reasoning":
+        return domain_expertise(model, task.domain)
+    if stage_name == "structured_output":
+        return model["performance"].get("json_reliability", family_fit(model, task))
+    return signal_fit(model, STAGE_FAMILIES.get(stage_name, stage_name))
 
 
 def composite_workflow_fit(model: Dict[str, Any], task: TaskFeatures) -> float:
@@ -1436,31 +1451,28 @@ def effective_prior(model: Dict[str, Any], family: str) -> Tuple[float, float]:
     )
 
 
-def estimate_request_cost_usd(model: Dict[str, Any], input_tokens: Optional[int], output_tokens: Optional[int], is_cached: bool = False) -> float:
-    if input_tokens is None:
-        input_tokens = 500
-    if output_tokens is None:
-        output_tokens = 50  # Provide a safe default for cost estimation when not specified
+def estimate_request_cost_usd(model: Dict[str, Any], input_tokens: int, output_tokens: int) -> float:
     return ((input_tokens / 1_000_000) * model["pricing"]["input_cost"] +
             (output_tokens / 1_000_000) * model["pricing"]["output_cost"])
 
 
-def estimate_request_latency_ms(model: Dict[str, Any], task: TaskFeatures, n_stages: int = 1) -> float:
+def estimate_first_word_ms(model: Dict[str, Any], task: TaskFeatures) -> float:
+    """Time until the first word of the answer appears. This is the wait that max_latency_ms limits."""
     lp = model.get("latency_profile", {})
     ttft = lp.get("ttft_ms_mean", model.get("ops_dynamic", {}).get("recent_latency_ms", 500) * 0.3)
-    tpot = lp.get("tpot_ms_mean", 15)
-    out_tokens = getattr(task, 'estimated_output_tokens', None)
-    if out_tokens is None:
-        out_tokens = 1000 if task.complexity == "high" else (250 if task.complexity == "medium" else 50)
-    base = ttft + (out_tokens * tpot)
     complexity_mult = {"low": 1.0, "medium": 1.25, "high": 1.60}.get(task.complexity, 1.0)
     modality_mult = 1.0
     if "audio" in task.input_formats or "video" in task.input_formats:
         modality_mult = 1.35
     elif "image" in task.input_formats or "pdf" in task.input_formats:
         modality_mult = 1.15
-    json_mult = 1.10 if task.requires_json else 1.0
-    return float(base * complexity_mult * modality_mult * json_mult * n_stages)
+    return float(ttft * complexity_mult * modality_mult)
+
+
+def estimate_total_ms(model: Dict[str, Any], task: TaskFeatures, output_tokens: Optional[int] = None) -> float:
+    """Time until the whole answer is written."""
+    tokens = task.estimated_output_tokens if output_tokens is None else output_tokens
+    return estimate_first_word_ms(model, task) + tokens * model.get("latency_profile", {}).get("tpot_ms_mean", 15)
 
 
 def feasibility_filter(
@@ -1479,10 +1491,11 @@ def feasibility_filter(
         if model["ops_dynamic"].get("incident_status") == "red":
             reasons[name] = "runtime_incident_red"
             continue
-        if rc.allowed_providers and model["provider"] not in rc.allowed_providers:
+        provider = model["provider"].lower()
+        if rc.allowed_providers and provider not in [x.lower() for x in rc.allowed_providers]:
             reasons[name] = "provider_not_allowed"
             continue
-        if rc.disallowed_providers and model["provider"] in rc.disallowed_providers:
+        if rc.disallowed_providers and provider in [x.lower() for x in rc.disallowed_providers]:
             reasons[name] = "provider_disallowed"
             continue
         if rc.allowed_tiers and model["tier"] not in rc.allowed_tiers:
@@ -1524,8 +1537,12 @@ def feasibility_filter(
         if ctx["window"] < task.min_context_window:
             reasons[name] = "insufficient_context_window"
             continue
-        # Budget pre-check
-        est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens, getattr(task, 'requires_context_caching', False))
+        # Latency and budget limits
+        first_word = estimate_first_word_ms(model, task)
+        if rc.max_latency_ms is not None and first_word > rc.max_latency_ms:
+            reasons[name] = f"estimated_latency_exceeds_limit:{first_word:.0f}"
+            continue
+        est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens)
         if rc.max_cost_usd is not None and est_cost > rc.max_cost_usd:
             reasons[name] = f"estimated_cost_exceeds_budget:{est_cost:.4f}"
             continue
@@ -1658,14 +1675,13 @@ def attach_contextual_quality(
     enriched = []
     for model in models:
         model = deepcopy(model)
-        g = model.get("priors", {}).get("global", {"alpha": 1.0, "beta": 1.0})
-        global_mean = beta_mean(g["alpha"], g["beta"])
+        global_mean = beta_mean(*global_prior(model))
         falpha, fbeta = effective_prior(model, task.primary_family)
         fam_mean = beta_mean(falpha, fbeta)
         fam_var = beta_variance(falpha, fbeta)
         fam_fit = family_fit(model, task)
         wf_fit = composite_workflow_fit(model, task)
-        dom_fit = min(1.0, model["domains"].get(DOMAIN_EXPERTISE_MAP.get(task.domain, "general"), 0.5))
+        dom_fit = domain_expertise(model, task.domain)
         rt_fit = runtime_health_score(model)
         fr_fit = freshness_score(model)
         contextual_mean = convex_combine(
@@ -1751,20 +1767,20 @@ def minmax_normalize(values: List[float], invert: bool = False) -> List[float]:
     return [1 - x for x in base] if invert else base
 
 
-def choose_effective_profile(task: TaskFeatures, requested: str) -> str:
+def choose_effective_profile(task: TaskFeatures, requested: Optional[str] = None) -> str:
+    """A profile the caller asks for wins over the inferred one, except on high-risk tasks."""
     if task.risk_tier == "high" and task.workflow_profile != "contract_review_intake":
         return "high_risk"
-    if task.workflow_profile in WEIGHT_PROFILES:
-        return task.workflow_profile
-    return requested if requested in WEIGHT_PROFILES else "balanced"
+    if requested in WEIGHT_PROFILES and task.risk_tier != "high":
+        return requested
+    return task.workflow_profile
 
 
 def compute_utilities(
     models: List[Dict[str, Any]],
     task: TaskFeatures,
-    profile_name: str = "balanced"
+    profile_name: str = "generic_balanced"
 ) -> List[Dict[str, Any]]:
-    profile_name = choose_effective_profile(task, profile_name)
     w = WEIGHT_PROFILES[profile_name]
     qvals = [m["q"]["runtime_adjusted_mean"] for m in models]
     uvals = [m["q"]["uncertainty"] for m in models]
@@ -1825,72 +1841,65 @@ def compute_utilities(
             utility -= 0.03
         if task.decomposition_needed and len(task.required_stages) > 2:
             utility -= 0.01
-        # SLA hard penalties
-        rc = task.request_constraints
-        est_latency = estimate_request_latency_ms(model, task)
-        est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens, getattr(task, 'requires_context_caching', False))
-        sla_violation = False
-        if rc.max_latency_ms is not None and est_latency > rc.max_latency_ms:
-            utility -= 0.15
-            sla_violation = True
-        if rc.max_cost_usd is not None and est_cost > rc.max_cost_usd:
-            utility -= 0.15
-            sla_violation = True
         m["u"] = {
             "profile_used": profile_name,
             "expected_utility": utility,
             "n_quality": q, "n_uncertainty": u, "n_cost": c,
             "n_latency": l, "n_reliability": r, "n_riskfit": rf, "n_runtime": rt,
-            "est_latency_ms": est_latency,
-            "est_cost_usd": est_cost,
-            "sla_violation": sla_violation,
+            "quality_weight": w.get("quality", 0.0),
+            "est_latency_ms": estimate_first_word_ms(model, task),
+            "est_cost_usd": estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens),
         }
         out.append(m)
     return sorted(out, key=lambda x: x["u"]["expected_utility"], reverse=True)
 
 
-def bounded_beta_sample(mean: float, variance: float) -> float:
+def bounded_beta_sample(mean: float, variance: float, rng: RNG = GLOBAL_RNG) -> float:
     max_var = max(mean * (1 - mean) - 1e-6, 1e-6)
     variance = max(min(variance, max_var), 1e-6)
     common = (mean * (1 - mean) / variance) - 1
     alpha = max(mean * common, 1.0)
     beta_param = max((1 - mean) * common, 1.0)
-    return float(GLOBAL_RNG.beta(alpha, beta_param))
+    return float(rng.beta(alpha, beta_param))
 
 
 def estimate_confidence(
     models: List[Dict[str, Any]],
     task: TaskFeatures,
-    profile_name: str = "balanced",
+    profile_name: str = "generic_balanced",
     n_sim: int = 1500
 ) -> Dict[str, Any]:
-    profile_name = choose_effective_profile(task, profile_name)
-    w = WEIGHT_PROFILES[profile_name]
-    wins = {m["name"]: 0 for m in models}
+    """Thompson sampling on the utility that picked the model.
+
+    In every round each model's quality is drawn from a Beta distribution, and the model with the
+    highest utility wins the round. Everything but the quality stays as it was scored.
+    """
+    # The same request with the same models gives the same confidence, in Python and in the browser.
+    names = sorted(m["name"] for m in models)
+    rng = RNG(fnv1a("|".join([task.raw_prompt, task.primary_family, task.domain, profile_name, *names])))
+    qualities = [m["q"]["runtime_adjusted_mean"] for m in models]
+    span = max(qualities) - min(qualities)
+    wins = [0] * len(models)
     for _ in range(n_sim):
-        sampled_utilities = []
-        for m in models:
-            sq = bounded_beta_sample(m["q"]["runtime_adjusted_mean"], max(m["q"]["family_variance"], 1e-4))
-            # Sampled utility aligned with the real utility's dominant terms
-            su = (
-                w.get("quality", 0.0) * sq
-                + w.get("cost", 0.0) * static_cost_score(m)
-                + w.get("latency", 0.0) * min(1.0, max(0.0, bounded_beta_sample(static_latency_score(m), 0.05)))
-                + w.get("reliability", 0.0) * reliability_score(m)
-                + w.get("runtime", 0.0) * runtime_health_score(m)
-            )
-            sampled_utilities.append((m["name"], su))
-        winner = max(sampled_utilities, key=lambda x: x[1])[0]
-        wins[winner] += 1
-    win_probs = {k: v / n_sim for k, v in wins.items()}
+        best, best_utility = 0, -math.inf
+        for i, m in enumerate(models):
+            draw = bounded_beta_sample(qualities[i], max(m["q"]["family_variance"], 1e-4), rng)
+            # The utility uses quality on the 0-1 scale between the worst and the best candidate.
+            shift = (draw - qualities[i]) / span if span > 1e-9 else 0.0
+            utility = m["u"]["expected_utility"] + m["u"]["quality_weight"] * shift
+            if utility > best_utility:
+                best, best_utility = i, utility
+        wins[best] += 1
+    win_probs = {m["name"]: w / n_sim for m, w in zip(models, wins)}
     ordered = sorted(win_probs.items(), key=lambda x: x[1], reverse=True)
-    top_name, top_prob = ordered[0]
-    second_prob = ordered[1][1] if len(ordered) > 1 else 0.0
+    pick = win_probs[models[0]["name"]]
     return {
         "win_probabilities": win_probs,
-        "top_model": top_name,
-        "top_confidence": top_prob,
-        "margin": top_prob - second_prob,
+        "top_model": ordered[0][0],
+        "top_confidence": ordered[0][1],
+        "pick_confidence": pick,
+        # How far the pick is ahead of the strongest other model. Negative if it isn't ahead.
+        "margin": pick - max([p for n, p in win_probs.items() if n != models[0]["name"]], default=0.0),
         "ordered": ordered,
         "n_simulations": n_sim,
         "calibration_note": "Calibrate against held-out labeled routing outcomes for production use."
@@ -1918,22 +1927,17 @@ def choose_verifier_models(
     return [s[0] for s in scored[:max_verifiers]]
 
 
-def select_best_for_stage(
-    models: List[Dict[str, Any]],
-    stage_name: str,
-    task: TaskFeatures
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    if not models:
-        return None, []
-    scored = []
-    for m in models:
-        sf = stage_fit(m, stage_name, task)
-        blended = 0.80 * sf + 0.20 * runtime_health_score(m)
-        scored.append((m, blended))
-    scored.sort(key=lambda x: x[1], reverse=True)
-    best = scored[0][0]
-    fallbacks = [s[0] for s in scored[1:3]]
-    return best, fallbacks
+# Handing a task from model to model costs time, so it has to raise the quality by at least this much.
+MULTI_STAGE_MIN_GAIN = 0.03
+
+
+def stage_utilities(models: List[Dict[str, Any]], stage_name: str, task: TaskFeatures) -> List[float]:
+    """The utility of each model for one stage: the same score, with its quality at that stage."""
+    fits = minmax_normalize([stage_fit(m, stage_name, task) for m in models])
+    return [
+        m["u"]["expected_utility"] + m["u"]["quality_weight"] * (fit - m["u"]["n_quality"])
+        for m, fit in zip(models, fits)
+    ]
 
 
 def generate_multi_stage_plan(
@@ -1944,39 +1948,50 @@ def generate_multi_stage_plan(
     policy: PolicyDecision,
     profile_name: str
 ) -> Optional[ExecutionPlan]:
-    if len(task.required_stages) < 2:
-        return None
+    """Give each stage to the model with the best utility for it.
+
+    Returns None unless that names several models, raises the quality clearly above what the best
+    single model (models[0]) reaches alone, and keeps the caller's limits.
+    """
     n_stages = len(task.required_stages)
-    in_per_stage = max(task.estimated_tokens // n_stages, 1)
-    out_per_stage = max((task.estimated_output_tokens or 500) // n_stages, 1)
+    if n_stages < 2:
+        return None
+    per_stage = [stage_utilities(models, stage, task) for stage in task.required_stages]
+    order = [sorted(range(len(models)), key=lambda i: utilities[i], reverse=True) for utilities in per_stage]
+    if len({ranked[0] for ranked in order}) < 2:
+        return None
+    # Both plans are measured the same way: the average fit of the chosen model at each stage.
+    quality = statistics.mean(stage_fit(models[r[0]], s, task) for s, r in zip(task.required_stages, order))
+    gain = quality - composite_workflow_fit(models[0], task)
+    if gain < MULTI_STAGE_MIN_GAIN:
+        return None
+
+    in_tokens, out_tokens = task.estimated_tokens, max(task.estimated_output_tokens // n_stages, 1)
     stage_routes: List[StageRoute] = []
-    total_latency = 0.0
-    total_cost = 0.0
-    stage_quality_scores: List[float] = []
-    for i, stage_name in enumerate(task.required_stages):
-        best, fallbacks = select_best_for_stage(models, stage_name, task)
-        if best is None:
-            return None
-        s_latency = estimate_request_latency_ms(best, task, n_stages=1) / max(n_stages, 1)
-        s_cost = estimate_request_cost_usd(best, in_per_stage, out_per_stage)
-        total_latency += s_latency
+    total_ms = first_word_ms = total_cost = 0.0
+    for i, (stage_name, ranked) in enumerate(zip(task.required_stages, order)):
+        best = models[ranked[0]]
+        # The first stage reads the request. Every later one reads the result of the stage before.
+        s_cost = estimate_request_cost_usd(best, in_tokens if i == 0 else out_tokens, out_tokens)
+        s_total = estimate_total_ms(best, task, out_tokens)
+        first_word_ms = total_ms + estimate_first_word_ms(best, task)
+        total_ms += s_total
         total_cost += s_cost
-        stage_quality_scores.append(stage_fit(best, stage_name, task))
         stage_routes.append(StageRoute(
             stage_id=i + 1,
             stage_name=stage_name,
             selected_model=best["name"],
-            fallback_models=[fb["name"] for fb in fallbacks],
+            fallback_models=[models[j]["name"] for j in ranked[1:3]],
             verifier_models=[v["name"] for v in verifier_models] if i == n_stages - 1 else [],
-            stage_confidence = confidence_data["win_probabilities"].get(best["name"], 0.0),
-            expected_latency_ms=s_latency,
+            stage_confidence=confidence_data["win_probabilities"].get(best["name"], 0.0),
+            expected_latency_ms=s_total,
             expected_cost_usd=s_cost,
-            explanation=f"Stage '{stage_name}' assigned to {best['name']} (best stage fit)."
+            explanation=f"Stage '{stage_name}' assigned to {best['name']} (best utility for this stage)."
         ))
-    for v in verifier_models:
-        total_latency += v["ops_dynamic"]["recent_latency_ms"] * 0.5
-        total_cost += estimate_request_cost_usd(v, out_per_stage, 500)
-    expected_quality = float(statistics.mean(stage_quality_scores)) if stage_quality_scores else 0.0
+    review_ms, review_cost = review_overhead(verifier_models, task)
+    limits = check_limits(task, first_word_ms, total_cost + review_cost)
+    if not (limits["within_latency_sla"] and limits["within_cost_sla"]):
+        return None
     return ExecutionPlan(
         plan_id=str(uuid.uuid4())[:12],
         plan_type="multi_stage",
@@ -1984,11 +1999,12 @@ def generate_multi_stage_plan(
         stage_routes=stage_routes,
         fallback_models=[],
         verifier_models=[v["name"] for v in verifier_models],
-        expected_latency_ms=total_latency,
-        expected_cost_usd=total_cost,
-        expected_quality=expected_quality,
-        confidence = confidence_data["win_probabilities"].get(best["name"], 0.0),
-        utility=0.0,
+        expected_latency_ms=first_word_ms,
+        expected_total_ms=total_ms + review_ms,
+        expected_cost_usd=total_cost + review_cost,
+        expected_quality=float(quality),
+        confidence=confidence_data["pick_confidence"],
+        utility=float(statistics.mean(u[ranked[0]] for u, ranked in zip(per_stage, order))),
         confidence_margin=confidence_data["margin"],
         profile_used=profile_name,
         explanation={
@@ -2002,7 +2018,9 @@ def generate_multi_stage_plan(
             "workflow_profile": task.workflow_profile,
             "verifiers_attached": [v["name"] for v in verifier_models],
             "policy_notes": policy.notes,
-            "note": "Per-stage specialization; sequential latency is additive.",
+            "quality_gain": gain,
+            "sla_check": limits,
+            "note": "Per-stage specialization; the stages run one after the other.",
         },
         trace={
             "router_version": ROUTER_VERSION,
@@ -2010,6 +2028,26 @@ def generate_multi_stage_plan(
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         }
     )
+
+
+def review_overhead(verifier_models: List[Dict[str, Any]], task: TaskFeatures) -> Tuple[float, float]:
+    """Time and cost of the reviews. A verifier reads the answer and writes about 200 tokens."""
+    return (
+        sum(estimate_total_ms(v, task, 200) for v in verifier_models),
+        sum(estimate_request_cost_usd(v, task.estimated_output_tokens, 200) for v in verifier_models),
+    )
+
+
+def check_limits(task: TaskFeatures, first_word_ms: float, cost_usd: float) -> Dict[str, Any]:
+    rc, budget = task.request_constraints, task.tenant_context.budget_remaining_usd
+    return {
+        "estimated_latency_ms": first_word_ms,
+        "estimated_cost_usd": cost_usd,
+        "max_latency_budget_ms": rc.max_latency_ms,
+        "max_cost_budget_usd": rc.max_cost_usd,
+        "within_latency_sla": rc.max_latency_ms is None or first_word_ms <= rc.max_latency_ms,
+        "within_cost_sla": cost_usd <= min([x for x in (rc.max_cost_usd, budget) if x is not None], default=math.inf),
+    }
 
 
 def generate_single_model_plan(
@@ -2021,8 +2059,9 @@ def generate_single_model_plan(
     fallback_models: List[Dict[str, Any]],
     profile_name: str
 ) -> ExecutionPlan:
-    est_latency = estimate_request_latency_ms(model, task)
-    est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens, getattr(task, 'requires_context_caching', False))
+    est_latency = estimate_first_word_ms(model, task)
+    est_total = estimate_total_ms(model, task)
+    est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens)
     stage_routes = []
     n_stages = max(len(task.required_stages), 1)
     for i, stage_name in enumerate(task.required_stages):
@@ -2031,18 +2070,16 @@ def generate_single_model_plan(
             stage_name=stage_name,
             selected_model=model["name"],
             fallback_models=[fb["name"] for fb in fallback_models[:2]],
-            verifier_models=[v["name"] for v in verifier_models],
-            stage_confidence = confidence_data["win_probabilities"].get(model["name"], 0.0),
-            expected_latency_ms=est_latency / n_stages,
+            verifier_models=[v["name"] for v in verifier_models] if i == n_stages - 1 else [],
+            stage_confidence=confidence_data["pick_confidence"],
+            expected_latency_ms=est_total / n_stages,
             expected_cost_usd=est_cost / n_stages,
             explanation=f"Stage '{stage_name}' handled by {model['name']}."
         ))
-    # Add verifier overhead
-    for v in verifier_models:
-        v_latency = v["ops_dynamic"]["recent_latency_ms"] * 0.5
-        v_cost = estimate_request_cost_usd(v, task.estimated_output_tokens, 500)
-        est_latency += v_latency
-        est_cost += v_cost
+    # The reviews come after the answer, so they add to the total time and not to the first word
+    review_ms, review_cost = review_overhead(verifier_models, task)
+    est_total += review_ms
+    est_cost += review_cost
     return ExecutionPlan(
         plan_id=str(uuid.uuid4())[:12],
         plan_type="single_model",
@@ -2051,9 +2088,10 @@ def generate_single_model_plan(
         fallback_models=[fb["name"] for fb in fallback_models[:3]],
         verifier_models=[v["name"] for v in verifier_models],
         expected_latency_ms=est_latency,
+        expected_total_ms=est_total,
         expected_cost_usd=est_cost,
-        expected_quality=model["q"]["runtime_adjusted_mean"],
-        confidence = confidence_data["win_probabilities"].get(model["name"], 0.0),
+        expected_quality=model["q"]["workflow_fit"],
+        confidence=confidence_data["pick_confidence"],
         utility=model["u"]["expected_utility"],
         confidence_margin=confidence_data["margin"],
         profile_used=profile_name,
@@ -2076,20 +2114,7 @@ def generate_single_model_plan(
                 "contextual_mean": model["q"]["contextual_mean"],
                 "runtime_adjusted_mean": model["q"]["runtime_adjusted_mean"],
             },
-            "sla_check": {
-                "estimated_latency_ms": est_latency,
-                "estimated_cost_usd": est_cost,
-                "max_latency_budget_ms": task.request_constraints.max_latency_ms,
-                "max_cost_budget_usd": task.request_constraints.max_cost_usd,
-                "within_latency_sla": (
-                    task.request_constraints.max_latency_ms is None
-                    or est_latency <= task.request_constraints.max_latency_ms
-                ),
-                "within_cost_sla": (
-                    task.request_constraints.max_cost_usd is None
-                    or est_cost <= task.request_constraints.max_cost_usd
-                ),
-            }
+            "sla_check": check_limits(task, est_latency, est_cost),
         },
         trace={
             "router_version": ROUTER_VERSION,
@@ -2107,14 +2132,14 @@ def generate_single_model_plan(
 def route(
     prompt: str,
     input_formats: Optional[List[str]] = None,
-    estimated_tokens: int = 2000,
+    estimated_tokens: Optional[int] = None,
     estimated_output_tokens: Optional[int] = None,
     artifact_hints: Optional[List[Dict[str, Any]]] = None,
     llm_parser: Optional[Callable] = None,
     request_constraints: Optional[RequestConstraints] = None,
     tenant_context: Optional[TenantContext] = None,
     files: Optional[List[str]] = None,
-    profile_name: str = "balanced",
+    profile_name: Optional[str] = None,
     registry: Optional[List[Dict[str, Any]]] = None,
     shadow_model: Optional[str] = None,
 ) -> RoutingDecision:
@@ -2188,8 +2213,10 @@ def route(
     # ---- Pareto reduction (with top-3 floor) ----
     frontier = pareto_frontier(enriched, eps=0.02)
     if len(frontier) < 3 and len(enriched) >= 3:
+        # Too few to compare: add the next best on quality, and keep those on the frontier.
+        kept = {m["name"] for m in frontier}
         ranked = sorted(enriched, key=lambda m: m["q"]["runtime_adjusted_mean"], reverse=True)
-        frontier = ranked[:3]
+        frontier += [m for m in ranked if m["name"] not in kept][:3 - len(frontier)]
     # ---- Utility scoring ----
     effective_profile = choose_effective_profile(task, profile_name)
     scored = compute_utilities(frontier, task, effective_profile)
@@ -2200,7 +2227,7 @@ def route(
     fallback_models = scored[1:4] if len(scored) > 1 else []
     # ---- Verifier planning ----
     verifier_models = choose_verifier_models(
-        all_models=feasible,
+        all_models=gated,  # a review sends the task to that model too, so it has to be allowed
         verifier_types=policy.require_verifier_types,
         selected_model_name=primary_model["name"],
         max_verifiers=2
@@ -2218,21 +2245,21 @@ def route(
             verifier_models=verifier_models, policy=policy,
             profile_name=effective_profile,
         )
-        # Adopt multi-stage only if it clearly improves expected quality
-        if multi_plan and multi_plan.expected_quality >= single_plan.expected_quality + 0.03:
+        if multi_plan:
             plan = multi_plan
     # ---- Abstention and escalation ladder ----
-    abstain = False
-    escalate = policy.must_escalate
-    if confidence_data["top_confidence"] < CONFIDENCE_ABSTAIN_THRESHOLD:
-        abstain = True
-        escalate = True
-    elif confidence_data["top_confidence"] < CONFIDENCE_ESCALATE_THRESHOLD:
-        escalate = True
-    elif confidence_data["top_confidence"] < task.request_constraints.min_confidence:
-        escalate = True
-    if task.risk_tier == "high" and confidence_data["top_confidence"] < CONFIDENCE_HIGH_THRESHOLD:
-        escalate = True
+    confidence = confidence_data["pick_confidence"]
+    abstain = confidence < task.request_constraints.min_confidence
+    escalate = (
+        abstain
+        or policy.must_escalate
+        or confidence < CONFIDENCE_ESCALATE_THRESHOLD
+        or (task.risk_tier == "high" and confidence < CONFIDENCE_HIGH_THRESHOLD)
+        # The reviews that the rules ask for can push a plan over the budget.
+        or not plan.explanation["sla_check"]["within_cost_sla"]
+        # The rules ask for a review, and no other allowed model is left to do it.
+        or bool(policy.require_verifier_types and not verifier_models)
+    )
     # ---- Shadow routing hook ----
     shadow_info = None
     if shadow_model:
@@ -2288,6 +2315,7 @@ def route(
         },
         "confidence": {
             "top_confidence": confidence_data["top_confidence"],
+            "pick_confidence": confidence,
             "margin": confidence_data["margin"],
             "win_probabilities": confidence_data["win_probabilities"],
             "min_confidence_threshold": task.request_constraints.min_confidence,
@@ -2307,7 +2335,7 @@ def route(
             "primary_model": primary_model["name"],
             "task_family": task.primary_family,
             "domain": task.domain,
-            "confidence": confidence_data["top_confidence"],
+            "confidence": confidence,
             "note": "Record outcome to update priors via Bayesian learning."
         }
     }
@@ -2393,9 +2421,9 @@ def format_decision_summary(decision: RoutingDecision) -> str:
         if decision.escalate_to_human:
             lines.append("!! ESCALATION: Human review required")
         lines.append("")
-    elif decision.selected_plan:
+    if decision.selected_plan:
         plan = decision.selected_plan
-        lines.append("-- Selected Plan --")
+        lines.append("-- Best Candidate (not certain enough to route) --" if decision.abstain else "-- Selected Plan --")
         lines.append(f"  Plan ID: {plan.plan_id}")
         lines.append(f"  Plan type: {plan.plan_type}")
         if plan.plan_type == "single_model":
@@ -2407,12 +2435,13 @@ def format_decision_summary(decision: RoutingDecision) -> str:
         lines.append(f"  Verifiers: {plan.verifier_models}")
         lines.append(f"  Profile used: {plan.profile_used}")
         lines.append(f"  Expected quality: {plan.expected_quality:.3f}")
-        lines.append(f"  Expected latency: {plan.expected_latency_ms:.0f} ms")
+        lines.append(f"  Expected first word: {plan.expected_latency_ms:.0f} ms")
+        lines.append(f"  Expected total time: {plan.expected_total_ms / 1000:.1f} s")
         lines.append(f"  Expected cost: ${plan.expected_cost_usd:.5f}")
         lines.append(f"  Confidence: {plan.confidence:.3f}")
         lines.append(f"  Confidence margin: {plan.confidence_margin:.3f}")
         lines.append("")
-        if decision.escalate_to_human:
+        if decision.escalate_to_human and not decision.abstain:
             lines.append("!! ESCALATION: Human review recommended")
             lines.append("")
         qb = plan.explanation.get("quality_breakdown", {})
@@ -2592,14 +2621,15 @@ def run_demo():
             "Selected Model": model_label,
             "Confidence": f"{plan.confidence:.3f}" if plan else "N/A",
             "Est. Cost": f"${plan.expected_cost_usd:.5f}" if plan else "N/A",
-            "Est. Latency": f"{plan.expected_latency_ms:.0f}ms" if plan else "N/A",
+            "First Word": f"{plan.expected_latency_ms:.0f}ms" if plan else "N/A",
+            "Total": f"{plan.expected_total_ms / 1000:.1f}s" if plan else "N/A",
             "Abstain": dec.abstain,
             "Escalate": dec.escalate_to_human,
             "Verifiers": len(plan.verifier_models) if plan else 0,
         })
     # Simple custom string formatting table instead of pandas
-    headers = ['Scenario', 'Selected Model', 'Conf', 'Est. Cost', 'Est. Latency', 'Abstain', 'Escalate', 'Verifiers']
-    col_widths = [28, 40, 6, 11, 14, 7, 8, 9]
+    headers = ['Scenario', 'Selected Model', 'Conf', 'Est. Cost', 'First Word', 'Total', 'Abstain', 'Escalate', 'Verifiers']
+    col_widths = [28, 40, 6, 11, 10, 7, 7, 8, 9]
     
     header_str = ' | '.join(h.ljust(w) for h, w in zip(headers, col_widths))
     print(header_str)
@@ -2608,7 +2638,7 @@ def run_demo():
     for row in summary_data:
         row_vals = [
             str(row['Scenario']), str(row['Selected Model']), str(row['Confidence']),
-            str(row['Est. Cost']), str(row['Est. Latency']), str(row['Abstain']),
+            str(row['Est. Cost']), str(row['First Word']), str(row['Total']), str(row['Abstain']),
             str(row['Escalate']), str(row['Verifiers'])
         ]
         row_str = ' | '.join(v.ljust(w) for v, w in zip(row_vals, col_widths))
@@ -2625,5 +2655,7 @@ def run_demo():
 def process_external_feedback(model_name: str, task_family: str, win: bool):
     """External interface for routing feedback to update Bayesian priors."""
     record_outcome(MODEL_REGISTRY, model_name, task_family, success=win)
+
+
 if __name__ == '__main__':
     run_demo()
