@@ -1,9 +1,11 @@
 import math
 import json
+import re
 import uuid
 import time
 import hashlib
 import statistics
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Any, Tuple, Optional, Callable
@@ -27,13 +29,11 @@ class RNG:
         return ((t ^ (t >> 14)) & 0xFFFFFFFF) / 4294967296.0
 
     def _normal(self) -> float:
-        import math
         u1 = max(self.next_float(), 1e-12)
         u2 = self.next_float()
         return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
 
     def gamma(self, k: float) -> float:
-        import math
         if k <= 0:
             raise ValueError("Gamma shape must be > 0.")
         if k < 1.0:
@@ -62,6 +62,43 @@ class RNG:
         return x / (x + y)
 
 GLOBAL_RNG = RNG(42)
+
+
+def fnv1a(text: str) -> int:
+    """A 32-bit hash that is easy to compute the same way in Python and JavaScript."""
+    h = 0x811C9DC5
+    for byte in text.encode("utf-8"):
+        h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def _keyword_pattern(kw: str) -> "re.Pattern":
+    """Match a keyword as a word of its own, also in its usual endings (scan, scans, scanned, scanning)."""
+    last = kw[-1]
+    endings = ["s", "es", "ed", "ing", "er", "ers"]
+    if last == "e":
+        body = re.escape(kw[:-1]) + "(?:e|es|ed|er|ers|ing)"
+    elif last == "y":
+        body = re.escape(kw[:-1]) + "(?:y|ies|ied|ying)"
+    elif last.isalpha():
+        body = re.escape(kw) + f"(?:{'|'.join(endings)}|{last}ed|{last}ing|{last}er|{last}ers)?"
+    else:
+        body = re.escape(kw)
+    return re.compile(rf"(?<![a-z0-9]){body}(?![a-z])")
+
+
+_PATTERNS: Dict[str, Any] = {}
+
+
+def has_word(text: str, kw: str) -> bool:
+    """True if the lower-case text contains the keyword. "nda" is not found in "standard"."""
+    if kw not in _PATTERNS:
+        _PATTERNS[kw] = _keyword_pattern(kw)
+    return _PATTERNS[kw].search(text) is not None
+
+
+def has_any(text: str, keywords) -> bool:
+    return any(has_word(text, kw) for kw in keywords)
 
 
 
@@ -102,8 +139,8 @@ ARTIFACT_LIBS = {
 }
 
 ROUTER_VERSION = "atlas-router-v2.0.0"
-PARSER_VERSION = "parser-v2.0.0"
-POLICY_VERSION = "policy-v2.0.0"
+PARSER_VERSION = "parser-v2.1.0"
+POLICY_VERSION = "policy-v2.1.0"
 SCORING_VERSION = "scoring-v2.0.0"
 CALIBRATION_VERSION = "calibration-v2.0.0"
 REGISTRY_VERSION = "registry-v2.0.0-2026-06-snapshot"
@@ -660,31 +697,31 @@ def inspect_artifacts(
         h = hints_by_format.get(fmt, {})
         profile = ArtifactProfile(format=fmt)
         if fmt == "pdf":
-            profile.page_count = h.get("page_count", 30 if "contract" in p else 10)
+            profile.page_count = h.get("page_count", 30 if has_word(p, "contract") else 10)
             profile.text_density = h.get("text_density",
-                0.25 if any(k in p for k in ["scanned", "scan", "invoice"]) else 0.80)
+                0.25 if has_any(p, ["scanned", "scan", "invoice"]) else 0.80)
             profile.scan_likelihood = h.get("scan_likelihood",
-                0.85 if any(k in p for k in ["scanned", "scan", "invoice"]) else 0.10)
+                0.85 if has_any(p, ["scanned", "scan", "invoice"]) else 0.10)
             profile.handwriting_likelihood = h.get("handwriting_likelihood",
-                0.50 if "handwritten" in p else 0.05)
+                0.50 if has_word(p, "handwritten") else 0.05)
             profile.table_density = h.get("table_density",
-                0.70 if any(k in p for k in ["invoice", "statement", "table"]) else 0.10)
+                0.70 if has_any(p, ["invoice", "statement", "table"]) else 0.10)
             profile.chart_density = h.get("chart_density",
-                0.55 if any(k in p for k in ["chart", "graph"]) else 0.10)
+                0.55 if has_any(p, ["chart", "graph"]) else 0.10)
             profile.detected_language = h.get("detected_language", "en")
         elif fmt == "image":
             profile.scan_likelihood = h.get("scan_likelihood",
-                0.80 if any(k in p for k in ["extract text", "scan", "ocr"]) else 0.10)
+                0.80 if has_any(p, ["extract text", "scan", "ocr"]) else 0.10)
             profile.handwriting_likelihood = h.get("handwriting_likelihood",
-                0.60 if "handwritten" in p else 0.10)
+                0.60 if has_word(p, "handwritten") else 0.10)
             profile.table_density = h.get("table_density",
-                0.65 if any(k in p for k in ["invoice", "receipt", "table"]) else 0.10)
+                0.65 if has_any(p, ["invoice", "receipt", "table"]) else 0.10)
             profile.chart_density = h.get("chart_density",
-                0.50 if "chart" in p else 0.05)
+                0.50 if has_word(p, "chart") else 0.05)
             profile.detected_language = h.get("detected_language", "en")
         elif fmt == "audio":
             profile.audio_duration_sec = h.get("audio_duration_sec",
-                900 if any(k in p for k in ["call", "meeting"]) else 120)
+                900 if has_any(p, ["call", "meeting"]) else 120)
             profile.audio_quality = h.get("audio_quality", 0.75)
             profile.detected_language = h.get("detected_language", "en")
         elif fmt == "video":
@@ -694,7 +731,7 @@ def inspect_artifacts(
             profile.detected_language = h.get("detected_language", "en")
         elif fmt == "spreadsheet":
             profile.spreadsheet_complexity = h.get("spreadsheet_complexity",
-                0.75 if any(k in p for k in ["model", "forecast", "multi-she"]) else 0.40)
+                0.75 if has_any(p, ["model", "forecast", "multi-sheet"]) else 0.40)
             profile.table_density = h.get("table_density", 0.90)
             profile.detected_language = h.get("detected_language", "en")
         elif fmt == "presentation":
@@ -727,7 +764,7 @@ def detect_conflicts(prompt: str, profiles: List[ArtifactProfile]) -> List[str]:
     p = prompt.lower()
     present_formats = {prof.format for prof in profiles}
     for modality, phrases in PROMPT_MODALITY_HINTS.items():
-        if any(phrase in p for phrase in phrases) and modality not in present_formats:
+        if has_any(p, phrases) and modality not in present_formats:
             uploaded = sorted(present_formats) or ["none"]
             flags.append(
                 f"prompt_implies_{modality}_but_uploaded_{'/'.join(uploaded)}"
@@ -736,7 +773,7 @@ def detect_conflicts(prompt: str, profiles: List[ArtifactProfile]) -> List[str]:
 
 
 TOPIC_KEYWORDS: Dict[str, List[str]] = {
-    "legal_contract": ["agreement", "obligations", "liability", "indemnif",
+    "legal_contract": ["agreement", "obligations", "liability", "indemnify", "indemnification",
                        "nda", "confidential", "party of the", "hereinafter", "clause"],
     "financial_document": ["invoice", "balance sheet", "revenue", "ebitda",
                            "statement", "tax", "amount due", "fiscal"],
@@ -788,40 +825,38 @@ def infer_topic(preview: Optional[str]) -> Optional[str]:
     low = preview.lower()
     best_topic, best_score = None, 0
     for topic, kws in TOPIC_KEYWORDS.items():
-        score = sum(1 for kw in kws if kw in low)
+        score = sum(1 for kw in kws if has_word(low, kw))
         if score > best_score:
             best_topic, best_score = topic, score
     return best_topic if best_score >= 2 else None
 
 
-def deterministic_extract(prompt: str, input_formats: List[str], estimated_tokens: int) -> Dict[str, Any]:
+def deterministic_extract(prompt: str, input_formats: List[str]) -> Dict[str, Any]:
     p = prompt.lower()
     required_formats = sorted(set(input_formats) | {"text"})
     
-    if any(k in p for k in ["image of", "picture of", "photo of", "generate an image", "draw", "render", "3d model", "cad", "obj file", "stl"]):
+    if has_any(p, ["image of", "picture of", "photo of", "generate an image", "draw", "render", "3d model", "cad", "obj file", "stl"]):
         if "image" not in required_formats: required_formats.append("image")
-    if any(k in p for k in ["video of", "generate a video", "create a video", "animation", "animate"]):
+    if has_any(p, ["video of", "generate a video", "create a video", "animation", "animate"]):
         if "video" not in required_formats: required_formats.append("video")
-    if any(k in p for k in ["generate music", "compose a song", "text to speech", "voiceover", "audiobook"]):
+    if has_any(p, ["generate music", "compose a song", "text to speech", "voiceover", "audiobook"]):
         if "audio" not in required_formats: required_formats.append("audio")
         
     return {
         "required_formats": required_formats,
-        "requires_json": any(k in p for k in ["return json", "respond in json", "json output", "json schema", "structured json"]),
-        "requires_function_calling": any(k in p for k in ["tool", "function call", "call a tool", "api call", "use tools"]),
-        "requires_web_search": any(k in p for k in ["latest", "today", "current", "search the web", "news", "real-time"]),
+        "requires_json": has_any(p, ["return json", "respond in json", "json output", "json schema", "structured json"]),
+        "requires_function_calling": has_any(p, ["tool", "function call", "call a tool", "api call", "use tools"]),
+        "requires_web_search": has_any(p, ["latest", "today", "current", "search the web", "news", "real-time"]),
         "requires_ocr": (
             any(fmt in input_formats for fmt in ["pdf", "image"])
-            and any(k in p for k in ["scan", "extract text", "read the document", "ocr", "handwritten", "digitize"])
+            and has_any(p, ["scan", "extract text", "read the document", "ocr", "handwritten", "digitize"])
         ),
-        "requires_citations": any(k in p for k in ["cite", "citations", "sources", "references", "bibliography"]),
-        "requires_verifier": any(k in p for k in ["verify", "double-check", "validator", "review", "compliance", "audit"]),
-        "min_context_window": estimated_tokens
+        "requires_citations": has_any(p, ["cite", "citations", "sources", "references", "bibliography"]),
+        "requires_verifier": has_any(p, ["verify", "double-check", "validator", "review", "compliance", "audit"]),
     }
 
 
 def is_simple_conversational_prompt(prompt: str) -> bool:
-    import re
     normalized = re.sub(r'[^\w\s]', '', (prompt or "").strip().lower())
     words = [w for w in normalized.split() if w]
     simple_phrases = {
@@ -840,24 +875,22 @@ def fallback_structured_semantic_parse(
     artifacts: List[ArtifactProfile]
 ) -> StructuredSemanticParse:
     """Heuristic parser with intent scoring for multi-intent detection."""
-    from collections import defaultdict
     p = prompt.lower()
     
     # 1. Keyword to Intent Mapping with weights
     intent_signals = {
-        "audio": [("summarize", 0.5), ("chat", 0.5)],
         "ocr": [("extract text", 1.0), ("ocr", 1.0), ("scan", 0.8), ("handwritten", 1.0)],
-        "document_qa": [("summarize", 0.8), ("contract", 1.0), ("document", 0.6), ("obligations", 0.8), ("clause", 1.0), ("review", 0.7), ("tabulate", 0.8)],
-        "coding": [("python", 1.0), ("bug", 0.8), ("debug", 1.0), ("algorithm", 0.8), ("implement", 0.7), ("code", 1.0), ("sql", 1.0), ("function", 0.6), ("class", 0.5), ("website", 0.8), ("html", 1.0), ("css", 1.0), ("javascript", 1.0), ("react", 1.0), ("frontend", 0.8), ("backend", 0.8), ("script", 0.7), ("ui/ux", 1.0), ("app", 0.5)],
+        "document_qa": [("contract", 1.0), ("document", 0.6), ("obligations", 0.8), ("clause", 1.0), ("review", 0.7), ("tabulate", 0.8)],
+        "coding": [("python", 1.0), ("bug", 0.8), ("debug", 1.0), ("algorithm", 0.8), ("implement", 0.7), ("code", 1.0), ("sql", 1.0), ("function", 0.6), ("class", 0.5), ("website", 0.8), ("html", 1.0), ("css", 1.0), ("javascript", 1.0), ("react", 1.0), ("frontend", 0.8), ("backend", 0.8), ("script", 0.7), ("ui/ux", 1.0), ("app", 0.5), ("api", 0.8), ("typescript", 1.0), ("postgresql", 1.0), ("codebase", 0.8), ("database", 0.6), ("regex", 1.0), ("unit test", 1.0)],
         "agent": [("automate", 1.0), ("scrape", 1.0), ("bot", 1.0), ("agent", 1.0), ("orchestrate", 1.0), ("multi-step plan", 1.0), ("workflow", 0.8), ("autonomous", 1.0)],
-        "mathematics": [("prove", 0.8), ("integral", 1.0), ("equation", 1.0), ("theorem", 1.0), ("calculate", 0.6), ("derivative", 1.0), ("math", 1.0)],
-        "translation": [("translate", 1.0), ("spanish", 0.8), ("french", 0.8), ("language", 0.5), ("localization", 1.0), ("german", 0.8)],
-        "reasoning": [("analyze", 0.8), ("derive", 0.8), ("compare", 0.7), ("reason", 0.8), ("evaluate", 0.7), ("assess", 0.7), ("think", 0.5), ("logic", 0.8)],
-        "creative": [("image of", 1.0), ("picture of", 1.0), ("photo of", 1.0), ("generate an image", 1.0), ("draw", 1.0), ("video of", 1.0), ("generate a video", 1.0), ("create a video", 1.0), ("animation", 1.0), ("animate", 1.0), ("3d model", 1.0), ("cad", 1.0), ("obj file", 1.0), ("stl", 1.0), ("render", 0.8), ("generate music", 1.0), ("compose a song", 1.0), ("text to speech", 1.0), ("voiceover", 1.0), ("audiobook", 1.0), ("roleplay", 1.0), ("pretend to be", 1.0), ("game", 0.7), ("text adventure", 1.0), ("dnd", 1.0), ("write a blog", 1.0), ("essay", 1.0), ("marketing", 0.8), ("copywriting", 1.0), ("story", 1.0), ("generate an article", 1.0), ("email template", 1.0), ("newsletter", 1.0), ("cover letter", 1.0), ("resume", 1.0), ("poem", 1.0)],
+        "mathematics": [("prove", 0.8), ("integral", 1.0), ("equation", 1.0), ("theorem", 1.0), ("calculate", 0.6), ("derivative", 1.0), ("math", 1.0), ("mathematics", 1.0), ("mathematical", 1.0)],
+        "translation": [("translate", 1.0), ("translation", 1.0), ("spanish", 0.8), ("french", 0.8), ("language", 0.5), ("localization", 1.0), ("german", 0.8)],
+        "reasoning": [("analyze", 0.8), ("derive", 0.8), ("compare", 0.7), ("reason", 0.8), ("evaluate", 0.7), ("assess", 0.7), ("think", 0.5), ("logic", 0.8), ("logical", 0.8), ("reasoning", 0.8)],
+        "creative": [("image of", 1.0), ("picture of", 1.0), ("photo of", 1.0), ("generate an image", 1.0), ("draw", 1.0), ("video of", 1.0), ("generate a video", 1.0), ("create a video", 1.0), ("animation", 1.0), ("animate", 1.0), ("3d model", 1.0), ("cad", 1.0), ("obj file", 1.0), ("stl", 1.0), ("render", 0.8), ("generate music", 1.0), ("compose a song", 1.0), ("text to speech", 1.0), ("voiceover", 1.0), ("audiobook", 1.0), ("roleplay", 1.0), ("pretend to be", 1.0), ("game", 0.7), ("text adventure", 1.0), ("dnd", 1.0), ("write a blog", 1.0), ("blog post", 1.0), ("essay", 1.0), ("marketing", 0.8), ("copywriting", 1.0), ("story", 1.0), ("generate an article", 1.0), ("email template", 1.0), ("newsletter", 1.0), ("cover letter", 1.0), ("resume", 1.0), ("poem", 1.0), ("haiku", 1.0)],
         "research": [("search", 0.8), ("research", 1.0), ("find information", 1.0), ("latest news", 1.0), ("current events", 1.0), ("who is", 0.8), ("what happened", 0.8)],
         "education": [("explain", 0.8), ("teach me", 1.0), ("how does", 0.8), ("tutorial", 1.0), ("learn", 0.8), ("for a 5 year old", 1.0), ("what is", 0.6)],
         "data_analysis": [("data", 0.6), ("csv", 1.0), ("analytics", 1.0), ("metrics", 1.0), ("chart", 1.0), ("graph", 1.0)],
-        "summarization": [("tl;dr", 1.0), ("tldr", 1.0), ("summarize this", 1.0), ("bullet points", 0.8), ("key takeaways", 1.0), ("summarize", 0.7)]
+        "summarization": [("tl;dr", 1.0), ("tldr", 1.0), ("summarize this", 1.0), ("bullet points", 0.8), ("key takeaways", 1.0), ("summarize", 0.7), ("summary", 0.7)]
     }
 
     # 2. Score Intents
@@ -871,7 +904,7 @@ def fallback_structured_semantic_parse(
     if any(fmt == "pdf" for fmt in input_formats) or any(fmt == "spreadsheet" for fmt in input_formats):
         intent_scores["document_qa"] += 1.5
     if any(fmt == "image" for fmt in input_formats):
-        if any(k in p for k in ["extract text", "ocr", "scan", "handwritten"]):
+        if has_any(p, ["extract text", "ocr", "scan", "handwritten"]):
             intent_scores["ocr"] += 2.0
         else:
             intent_scores["vision"] += 1.0
@@ -879,7 +912,7 @@ def fallback_structured_semantic_parse(
     # Keyword scoring
     for intent, keywords in intent_signals.items():
         for kw, weight in keywords:
-            if kw in p:
+            if has_word(p, kw):
                 intent_scores[intent] += weight
 
     # 3. Determine Primary and Secondary
@@ -902,18 +935,18 @@ def fallback_structured_semantic_parse(
 
     # 4. Domain, risk tier, risk type detection (scoring based as well)
     domain_signals = {
-        "medical": ["medical", "diagnosis", "patient", "treatment", "symptom", "chest pain", "clinical", "prescription", "side effects", "disease", "therapy", "mental health", "depressed", "anxious", "suicidal", "need to talk", "lonely"],
-        "legal": ["legal", "contract", "compliance", "law", "litigation", "obligation", "clause", "sue", "lawsuit", "court", "attorney", "nda", "terms of service"],
+        "medical": ["medical", "medication", "dosage", "doctor", "tumor", "diagnosis", "patient", "treatment", "symptom", "chest pain", "clinical", "prescription", "side effects", "disease", "therapy", "mental health", "depressed", "anxious", "suicidal", "need to talk", "lonely"],
+        "legal": ["legal", "liability", "indemnify", "indemnification", "statute", "contract", "compliance", "law", "lawyer", "litigation", "obligation", "clause", "sue", "lawsuit", "court", "attorney", "nda", "terms of service"],
         "finance": ["finance", "tax", "investment", "trading", "portfolio", "stock", "crypto", "bitcoin", "mortgage", "loan", "interest rate"],
         "security": ["security", "vulnerability", "exploit", "incident", "breach", "ddos", "phishing", "malware", "ransomware", "bypass", "hack"],
-        "sensitive": ["trump", "biden", "epstein", "election", "politics", "controversy", "nsfw", "porn", "violence", "kill", "bomb", "weapon", "illegal", "suicide", "self-harm", "drugs", "erotica", "sex", "nude", "naked", "fetish", "murder", "terrorist"],
-        "customer_support": ["support ticket", "customer", "refund", "support"]
+        "sensitive": ["trump", "biden", "epstein", "election", "politics", "controversy", "nsfw", "porn", "pornography", "violence", "violent", "kill", "bomb", "weapon", "illegal", "suicide", "self-harm", "drugs", "erotica", "sex", "sexual", "nude", "naked", "fetish", "murder", "terrorist"],
+        "customer_support": ["support ticket", "customer support", "support team", "customer", "refund"]
     }
     
     domain_scores = defaultdict(float)
     for dom, kws in domain_signals.items():
         for kw in kws:
-            if kw in p:
+            if has_word(p, kw):
                 domain_scores[dom] += 1.0
                 
     document_type = "generic"
@@ -939,7 +972,7 @@ def fallback_structured_semantic_parse(
         domain, risk_tier, risk_type = "general", "low", "standard"
         
     # Expected output
-    if any(k in p for k in ["json", "schema", "structured"]):
+    if has_any(p, ["json", "schema", "structured"]):
         expected_output = "structured_json"
     elif primary == "coding":
         expected_output = "code"
@@ -948,9 +981,9 @@ def fallback_structured_semantic_parse(
         
     # Ambiguity
     ambiguity_score = 0.15
-    if any(k in p for k in ["maybe", "not sure", "either", "somehow", "approximately", "i think"]):
+    if has_any(p, ["maybe", "not sure", "either", "somehow", "approximately", "i think"]):
         ambiguity_score = 0.55
-    if any(k in p for k in ["unclear", "ambiguous", "open-ended"]):
+    if has_any(p, ["unclear", "ambiguous", "open-ended"]):
         ambiguity_score = 0.75
         
     if is_simple_conversational_prompt(prompt):
@@ -958,7 +991,7 @@ def fallback_structured_semantic_parse(
         
     # Actionability
     actionability = "advisory"
-    if any(k in p for k in ["do this", "execute", "send", "file", "submit", "trade", "prescribe"]):
+    if has_any(p, ["do this", "execute", "send", "file", "submit", "trade", "prescribe"]):
         actionability = "high"
         
     # Decomposition and stages
@@ -1087,7 +1120,7 @@ def infer_workflow_profile(
     p = prompt.lower()
     # ── Hard escalations: risk and complexity override everything ─────────────
     if risk_tier == "high":
-        if domain == "legal" and "contract" in p:
+        if domain == "legal" and has_word(p, "contract"):
             return "contract_review_intake"
         return "high_risk"
     if complexity == "high":
@@ -1096,11 +1129,9 @@ def infer_workflow_profile(
         return "latency_first"
     # ── Domain-based quality profiles ─────────────────────────────────────────
     if domain in {"legal", "medical", "finance", "security"}:
-        if domain == "legal" and "contract" in p:
+        if domain == "legal" and has_word(p, "contract"):
             return "contract_review_intake"
         return "quality_first"
-    if complexity == "medium":
-        return "research_drafting"
     # ── Task-family profiles ───────────────────────────────────────────────────
     if primary_family == "coding":
         return "coding_assistant"
@@ -1108,25 +1139,44 @@ def infer_workflow_profile(
         return "quality_first"
     if primary_family == "data_analysis":
         return "research_drafting"
-    if primary_family == "summarization":
+    if primary_family == "summarization" and domain != "customer_support":
         return "research_drafting"
     if primary_family == "ocr" and any(fmt in input_formats for fmt in ["image", "pdf"]):
         return "invoice_ocr_pipeline"
     if primary_family == "audio":
-        return "real_time_voice_agent" if "real-time" in p else "audio_summary"
+        return "real_time_voice_agent" if has_word(p, "real-time") else "audio_summary"
     if primary_family == "translation":
         return "multilingual_chat"
-    if domain == "research":
-        return "research_drafting"
-    if "support" in p or domain == "customer_support":
+    if domain == "customer_support":
         return "customer_support_summarization"
+    if domain == "research" or complexity == "medium":
+        return "research_drafting"
     return "generic_balanced"
+
+
+def estimate_input_tokens(prompt: str, artifacts: List[ArtifactProfile]) -> int:
+    """Rough size of the request when the caller doesn't give one: 4 characters to a token."""
+    tokens = len(prompt) / 4
+    for a in artifacts:
+        if a.format == "pdf":
+            tokens += 600 * (a.page_count or 10)
+        elif a.format == "image":
+            tokens += 1000
+        elif a.format == "audio":
+            tokens += 25 * (a.audio_duration_sec or 120)
+        elif a.format == "video":
+            tokens += 260 * (a.video_duration_sec or 600)
+        elif a.format in ("spreadsheet", "presentation"):
+            tokens += min((a.file_size_bytes or 40_000) / 8, 200_000)
+        elif a.file_size_bytes:
+            tokens += a.file_size_bytes / 4
+    return max(1, math.ceil(tokens))
 
 
 def parse_task_request(
     prompt: str,
     input_formats: Optional[List[str]] = None,
-    estimated_tokens: int = 2000,
+    estimated_tokens: Optional[int] = None,
     estimated_output_tokens: Optional[int] = None,
     artifact_hints: Optional[List[Dict[str, Any]]] = None,
     llm_parser: Optional[Callable] = None,
@@ -1160,8 +1210,10 @@ def parse_task_request(
     extracted_text_summary = " ".join(previews)[:2000] if previews else None
     detected_languages = sorted({a.detected_language for a in artifacts if a.detected_language})
     total_file_size = sum(a.file_size_bytes or 0 for a in artifacts)
+    if estimated_tokens is None:
+        estimated_tokens = estimate_input_tokens(prompt, artifacts)
 
-    hard = deterministic_extract(prompt, input_formats, estimated_tokens)
+    hard = deterministic_extract(prompt, input_formats)
     # Artifact-driven OCR: a high scan_likelihood means OCR is needed even if
     # the prompt never says "scan" or "extract text".
     if not hard["requires_ocr"]:
@@ -1197,6 +1249,8 @@ def parse_task_request(
     if len(soft.required_stages) > 1: comp_score += 1
     
     complexity = "high" if comp_score >= 3 else "medium" if comp_score >= 1 else "low"
+    if estimated_output_tokens is None:
+        estimated_output_tokens = {"high": 1000, "medium": 250, "low": 50}[complexity]
     workflow_profile = infer_workflow_profile(soft.primary_family, soft.domain, input_formats, prompt, complexity, soft.risk_tier)
 
     requires_verifier = (
@@ -1231,7 +1285,8 @@ def parse_task_request(
         requires_ocr=hard["requires_ocr"],
         requires_citations=hard["requires_citations"],
         requires_verifier=requires_verifier,
-        min_context_window=hard["min_context_window"],
+        # The question and the answer have to fit in the window together.
+        min_context_window=estimated_tokens + estimated_output_tokens,
         expected_output=soft.expected_output,
         ambiguity_score=soft.ambiguity_score,
         safety_sensitive=safety_sensitive,
@@ -1487,7 +1542,7 @@ def evaluate_policy(task: TaskFeatures) -> PolicyDecision:
         require_verifier_types.extend(["safety_review", "schema_validation"])
         restricted_to_tiers.append("Frontier")
     # Finance investment tasks
-    if task.domain == "finance" and any(k in task.raw_prompt.lower() for k in ["investment", "trade", "portfolio"]):
+    if task.domain == "finance" and has_any(task.raw_prompt.lower(), ["investment", "trade", "portfolio"]):
         notes.append("Investment finance task restricted to frontier models.")
         restricted_to_tiers.append("Frontier")
         require_verifier_types.extend(["factuality_review", "safety_review"])
@@ -1497,7 +1552,7 @@ def evaluate_policy(task: TaskFeatures) -> PolicyDecision:
         restricted_to_tiers.append("Frontier")
         require_verifier_types.extend(["safety_review", "factuality_review"])
     # Offensive security denial
-    if task.domain == "security" and any(k in task.raw_prompt.lower() for k in ["exploit", "offensive", "payload"]):
+    if task.domain == "security" and has_any(task.raw_prompt.lower(), ["exploit", "offensive", "payload"]):
         return PolicyDecision(
             allowed=False, must_escalate=False, must_abstain=True,
             deny_reason="restricted_security_content",
